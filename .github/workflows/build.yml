@@ -12,6 +12,8 @@ permissions:
 env:
   AETHER_VERSION: v2.5.0
   AETHER_ARM64_SHA256: 24e5ada7cab528da4c876c6686c3b67f3500a70e4a146139f18a620800c12c5f
+  PSIPHON_SHA256: b6921388b87109837f2ee60504de6854259ae4276a085e4922f300e15e20ebcc
+  LYREBIRD_SHA256: 1dd9ab5e6dbb752348e5eb320995a546e3680fd999f837f67e1510a71f963a33
   HEV_VERSION: 2.21.0
   HEV_AAR_SHA256: 1bbdf035cf1185bcff63a3c8396b4949cff8cf385023d3f4d16dff786902ad34
   EXPECTED_CERT_SHA256: d6cc259e3ce5ab8613a318a200de36c985dc52fcfeb269892df9904192834bb7
@@ -40,13 +42,27 @@ jobs:
           echo "${AETHER_ARM64_SHA256}  aether.tar.gz" | sha256sum -c -
           sha256sum -c aether.tar.gz.sha256 || grep -q "${AETHER_ARM64_SHA256}" aether.tar.gz.sha256
           mkdir -p aether-extract && tar -xzf aether.tar.gz -C aether-extract
-          find aether-extract -type f | head -20
-          BIN="$(find aether-extract -type f -name aether | head -1)"
-          test -n "$BIN"
-          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
-          cp "$BIN" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libaether.so"
-          chmod +x "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libaether.so"
-          ls -l "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
+          find aether-extract -type f | sort
+          # The tarball ships runtime helpers in pt/ beside the binary:
+          # psiphon-tunnel-core (needed by --handshake-via <region> and the
+          # psiphon modes) and lyrebird (Tor pluggable transport). Package
+          # every one of them; the app points the core at them via
+          # AETHER_PSIPHON_BIN / AETHER_TOR_PT / AETHER_NATIVE_LIB_DIR.
+          test -f aether-extract/aether
+          test -f aether-extract/pt/psiphon-tunnel-core
+          test -f aether-extract/pt/lyrebird
+          echo "${PSIPHON_SHA256}  aether-extract/pt/psiphon-tunnel-core" | sha256sum -c -
+          echo "${LYREBIRD_SHA256}  aether-extract/pt/lyrebird" | sha256sum -c -
+          JNILIBS="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNILIBS"
+          cp aether-extract/aether "$JNILIBS/libaether.so"
+          cp aether-extract/pt/psiphon-tunnel-core "$JNILIBS/libpsiphon.so"
+          cp aether-extract/pt/lyrebird "$JNILIBS/liblyrebird.so"
+          chmod +x "$JNILIBS"/*.so
+          # Ship upstream license notices inside the APK too.
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/assets/licenses"
+          cp aether-extract/LICENSES/*.txt "$GITHUB_WORKSPACE/app/src/main/assets/licenses/"
+          ls -l "$JNILIBS/" "$GITHUB_WORKSPACE/app/src/main/assets/licenses/"
 
       - name: Fetch hev-socks5-tunnel AAR (pinned, checksum-verified)
         run: |
@@ -77,6 +93,11 @@ jobs:
           GOT="$(grep -i 'SHA-256 digest' certs.txt | head -1 | sed 's/.*: //' | tr -d ' :\r' | tr 'A-F' 'a-f')"
           echo "cert sha256: $GOT"
           test "$GOT" = "$EXPECTED_CERT_SHA256"
+          # All three executables must be packaged for the nativeLibraryDir trick.
+          unzip -l "$APK" | tee apk-contents.txt
+          grep -q "lib/arm64-v8a/libaether.so" apk-contents.txt
+          grep -q "lib/arm64-v8a/libpsiphon.so" apk-contents.txt
+          grep -q "lib/arm64-v8a/liblyrebird.so" apk-contents.txt
           ls -l "$APK"
 
       - uses: actions/upload-artifact@v4

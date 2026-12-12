@@ -86,6 +86,24 @@ class AetherVpnService : VpnService() {
                 .redirectErrorStream(true)
             pb.environment()["HOME"] = filesDir.absolutePath
             pb.environment()["TMPDIR"] = cacheDir.absolutePath
+            // Runtime helpers shipped in the upstream tarball's pt/ folder,
+            // packaged as lib*.so so they exec from nativeLibraryDir.
+            // --handshake-via <region> starts psiphon; Tor bridge modes use
+            // lyrebird. Without these the core exits immediately.
+            val nativeDir = applicationInfo.nativeLibraryDir
+            val psiphonBin = File(nativeDir, "libpsiphon.so")
+            val lyrebirdBin = File(nativeDir, "liblyrebird.so")
+            pb.environment()["AETHER_NATIVE_LIB_DIR"] = nativeDir
+            if (psiphonBin.exists()) {
+                pb.environment()["AETHER_PSIPHON_BIN"] = psiphonBin.absolutePath
+            } else {
+                CoreState.log("WARNING: psiphon helper missing: ${psiphonBin.absolutePath}")
+            }
+            if (lyrebirdBin.exists()) {
+                pb.environment()["AETHER_TOR_PT"] = lyrebirdBin.absolutePath
+            }
+            val psiphonDir = File(filesDir, "psiphon").apply { mkdirs() }
+            pb.environment()["AETHER_PSIPHON_DIR"] = psiphonDir.absolutePath
             val process = pb.start()
             coreProcess = process
             thread(name = "aether-log") {

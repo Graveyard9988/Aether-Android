@@ -37,7 +37,10 @@ upstream releases and checksum-verified), exposes its local SOCKS5 proxy
 GitHub Actions (`.github/workflows/build.yml`) builds the APK: it downloads the
 pinned Aether v2.5.0 android-arm64 tarball and hev-socks5-tunnel 2.21.0 AAR,
 verifies their SHA-256 checksums, signs with a stable debug key (so updates
-install in place), and verifies the APK certificate.
+install in place), and verifies the APK certificate. The tarball's `pt/`
+runtime helpers (psiphon-tunnel-core for `--handshake-via`, lyrebird for Tor
+bridges) are packaged alongside the core and wired up via
+`AETHER_PSIPHON_BIN` / `AETHER_TOR_PT`.
 
 ## Licence
 
