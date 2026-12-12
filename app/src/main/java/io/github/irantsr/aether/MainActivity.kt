@@ -1,129 +1,458 @@
 package io.github.irantsr.aether
 
 import android.Manifest
-import android.app.Activity
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.CheckBox
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.shape.ShapeAppearanceModel
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
-    private lateinit var modeSpinner: Spinner
-    private lateinit var handshakeCheck: CheckBox
-    private lateinit var handshakeEdit: EditText
-    private lateinit var nat64Spinner: Spinner
-    private lateinit var sniEdit: EditText
-    private lateinit var scanSpinner: Spinner
-    private lateinit var noizeSpinner: Spinner
-    private lateinit var startButton: Button
+    // Palette (dark-first, teal/sky accent on deep navy)
+    private val bg = Color.parseColor("#060D18")
+    private val surface = Color.parseColor("#0E1D31")
+    private val surface2 = Color.parseColor("#16283F")
+    private val outline = Color.parseColor("#2A425F")
+    private val accent = Color.parseColor("#2DD4BF")
+    private val accent2 = Color.parseColor("#38BDF8")
+    private val amber = Color.parseColor("#FBBF24")
+    private val danger = Color.parseColor("#FB7185")
+    private val textMain = Color.parseColor("#E6F1FF")
+    private val textMuted = Color.parseColor("#93A9C4")
+    private val onAccent = Color.parseColor("#04211D")
+
+    private var modeIdx = 0
+    private var nat64Idx = 0
+    private var scanIdx = 0
+    private var noizeIdx = 0
+    private var useHandshake = true
+    private var handshakeValue = "DE"
+
+    private lateinit var sniEdit: TextInputEditText
+    private lateinit var statusPill: TextView
     private lateinit var statusText: TextView
+    private lateinit var summaryText: TextView
+    private lateinit var heroButton: LinearLayout
+    private lateinit var heroRing: View
+    private lateinit var heroLabel: TextView
+    private lateinit var heroIcon: ImageView
+    private lateinit var countryFlag: TextView
+    private lateinit var countryName: TextView
+    private lateinit var countrySub: TextView
+    private lateinit var countryRow: LinearLayout
     private lateinit var logText: TextView
     private lateinit var logScroll: ScrollView
+    private lateinit var logChevron: TextView
+    private var logExpanded = false
+    private var pulse: ObjectAnimator? = null
+    private var lastState = -1
+
     private val handler = Handler(Looper.getMainLooper())
     private var lastLogLength = -1
 
     private val ticker = object : Runnable {
         override fun run() {
-            statusText.text = CoreState.status
-            startButton.text = if (CoreState.running) "Stop" else "Start"
+            updateState()
             val log = CoreState.snapshot()
             if (log.length != lastLogLength) {
                 lastLogLength = log.length
                 logText.text = log
-                logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                if (logExpanded) logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
             }
             handler.postDelayed(this, 500)
         }
     }
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun text(s: String, size: Float, color: Int = textMain, bold: Boolean = false) =
+        TextView(this).apply {
+            text = s
+            textSize = size
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            includeFontPadding = false
+        }
+
+    private fun rounded(fill: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+            if (stroke != null) setStroke(dp(1), stroke)
+        }
+
+    private fun card(content: LinearLayout): MaterialCardView = MaterialCardView(this).apply {
+        radius = dp(24).toFloat()
+        cardElevation = 0f
+        setCardBackgroundColor(surface)
+        strokeColor = outline
+        strokeWidth = dp(1)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(14) }
+        addView(content.apply { setPadding(dp(18), dp(16), dp(18), dp(18)) })
+    }
+
+    private fun sectionHeader(icon: String, title: String, sub: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(text(icon, 20f).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) }
+                gravity = Gravity.CENTER
+                background = rounded(surface2, 14)
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(text(title, 16f, textMain, bold = true))
+                addView(text(sub, 12f, textMuted).apply { setPadding(0, dp(3), 0, 0) })
+            })
+        }
+
+    private fun chipGroup(
+        labels: List<String>, selected: Int, onPick: (Int) -> Unit
+    ): ChipGroup {
+        val group = ChipGroup(this).apply {
+            isSingleSelection = true
+            isSelectionRequired = true
+            chipSpacingHorizontal = dp(8)
+            chipSpacingVertical = dp(8)
+        }
+        labels.forEachIndexed { i, label ->
+            val chip = Chip(this).apply {
+                text = label
+                isCheckable = true
+                isCheckedIconVisible = false
+                isChipIconVisible = false
+                textSize = 13f
+                shapeAppearanceModel = ShapeAppearanceModel.builder()
+                    .setAllCornerSizes(dp(14).toFloat()).build()
+                chipBackgroundColor = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(accent, surface2)
+                )
+                setTextColor(
+                    ColorStateList(
+                        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                        intArrayOf(onAccent, textMain)
+                    )
+                )
+                chipStrokeColor = ColorStateList.valueOf(outline)
+                chipStrokeWidth = dp(1).toFloat()
+                setOnClickListener { onPick(i) }
+            }
+            group.addView(chip)
+            if (i == selected) group.check(chip.id)
+        }
+        return group
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = Settings.prefs(this)
-        val pad = (16 * resources.displayMetrics.density).toInt()
-
-        fun label(text: String) = TextView(this).apply {
-            this.text = text
-            textSize = 14f
-            setPadding(0, pad / 2, 0, 4)
-        }
-        fun spinner(items: List<String>, selected: Int) = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items)
-            setSelection(selected.coerceIn(0, items.size - 1))
-        }
-        fun edit(value: String, hint: String) = EditText(this).apply {
-            setText(value)
-            this.hint = hint
-            inputType = InputType.TYPE_CLASS_TEXT
-            isSingleLine = true
-        }
-
-        modeSpinner = spinner(Settings.MODES, prefs.getInt("mode", 0))
-        handshakeCheck = CheckBox(this).apply {
-            text = "Use handshake-via (foreign exit, HTTP/3 modes)"
-            isChecked = prefs.getBoolean("useHandshake", true)
-        }
-        handshakeEdit = edit(prefs.getString("handshakeVia", "DE") ?: "DE", "Country code (DE) or proxy URL")
-        nat64Spinner = spinner(Settings.NAT64, prefs.getInt("nat64", 0))
-        sniEdit = edit(prefs.getString("sni", "") ?: "", "MASQUE SNI list, comma-separated (blank = auto)")
-        scanSpinner = spinner(Settings.SCAN, prefs.getInt("scan", 0))
-        noizeSpinner = spinner(Settings.NOIZE, prefs.getInt("noize", 0))
-        statusText = TextView(this).apply { textSize = 16f; setPadding(0, pad, 0, pad / 2) }
-        startButton = Button(this).apply {
-            text = "Start"
-            setOnClickListener { if (CoreState.running) stopVpn() else startVpn() }
-        }
-        logText = TextView(this).apply {
-            textSize = 11f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextIsSelectable(true)
-        }
-        logScroll = ScrollView(this).apply {
-            addView(logText)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (320 * resources.displayMetrics.density).toInt()
-            )
-        }
+        modeIdx = prefs.getInt("mode", 0).coerceIn(0, Settings.MODES.size - 1)
+        nat64Idx = prefs.getInt("nat64", 0).coerceIn(0, Settings.NAT64.size - 1)
+        scanIdx = prefs.getInt("scan", 0).coerceIn(0, Settings.SCAN.size - 1)
+        noizeIdx = prefs.getInt("noize", 0).coerceIn(0, Settings.NOIZE.size - 1)
+        useHandshake = prefs.getBoolean("useHandshake", true)
+        handshakeValue = prefs.getString("handshakeVia", "DE")?.trim().orEmpty().ifEmpty { "DE" }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-            addView(TextView(this@MainActivity).apply { text = "Aether"; textSize = 26f })
-            addView(TextView(this@MainActivity).apply {
-                text = "WARP tunnel client (Aether v2.5.0 core) — VPN mode"
-                textSize = 13f
-            })
-            addView(label("Mode")); addView(modeSpinner)
-            addView(handshakeCheck)
-            addView(label("Handshake-via country / proxy")); addView(handshakeEdit)
-            addView(label("gool exit country (NAT64)")); addView(nat64Spinner)
-            addView(label("MASQUE SNI")); addView(sniEdit)
-            addView(label("Endpoint scan")); addView(scanSpinner)
-            addView(label("Obfuscation (noize)")); addView(noizeSpinner)
-            addView(statusText)
-            addView(startButton)
-            addView(label("Log"))
-            addView(logScroll)
-            addView(TextView(this@MainActivity).apply {
-                text = "Tip: on HyperOS/MIUI enable Autostart for this app and set battery usage to unrestricted, or Android may refuse to start the VPN service."
-                textSize = 12f
-                setPadding(0, pad, 0, 0)
-            })
+            setPadding(dp(20), dp(28), dp(20), dp(28))
         }
-        setContentView(ScrollView(this).apply { addView(root) })
+
+        // ---- Header ----
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_launcher_foreground)
+                layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply { marginEnd = dp(14) }
+                background = rounded(Color.parseColor("#0A2547"), 16, outline)
+                setPadding(dp(5), dp(5), dp(5), dp(5))
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(text("Aether", 28f, textMain, bold = true))
+                addView(text("WARP tunnel  •  core v2.5.0  •  VPN mode", 12.5f, textMuted)
+                    .apply { setPadding(0, dp(4), 0, 0) })
+            })
+            statusPill = text("●  Stopped", 12f, textMuted, bold = true).apply {
+                background = rounded(surface2, 999, outline)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+            }
+            addView(statusPill)
+        })
+
+        // ---- Hero connect ----
+        val hero = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(196), dp(196)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(26)
+            }
+        }
+        heroRing = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(176), dp(176), Gravity.CENTER)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), accent)
+            }
+            alpha = 0.35f
+        }
+        heroButton = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(dp(148), dp(148), Gravity.CENTER)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { if (CoreState.running) stopVpn() else startVpn() }
+        }
+        heroIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_power)
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+        }
+        heroLabel = text("CONNECT", 15f, textMain, bold = true).apply {
+            setPadding(0, dp(8), 0, 0)
+            letterSpacing = 0.18f
+        }
+        heroButton.addView(heroIcon)
+        heroButton.addView(heroLabel)
+        hero.addView(heroRing)
+        hero.addView(heroButton)
+        root.addView(hero)
+
+        statusText = text("Stopped", 17f, textMain, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, 0)
+        }
+        root.addView(statusText)
+        summaryText = text("", 13f, textMuted).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(6), dp(12), 0)
+        }
+        root.addView(summaryText)
+
+        // ---- Mode ----
+        root.addView(card(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sectionHeader("🧭", "Tunnel mode", "How Aether reaches Cloudflare"))
+            addView(ScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+                addView(chipGroup(Settings.MODE_SHORT, modeIdx) { i ->
+                    modeIdx = i; saveSettings(); updateSummary()
+                })
+            })
+        }))
+
+        // ---- Handshake-via country ----
+        root.addView(card(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(sectionHeader("🌍", "Foreign exit", "Handshake-via country / proxy").apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(MaterialSwitch(this@MainActivity).apply {
+                    isChecked = useHandshake
+                    setOnCheckedChangeListener { _, checked ->
+                        useHandshake = checked
+                        countryRow.alpha = if (checked) 1f else 0.45f
+                        saveSettings(); updateSummary()
+                    }
+                })
+            })
+            countryRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(surface2, 18, outline)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(16) }
+                alpha = if (useHandshake) 1f else 0.45f
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { showCountryPicker() }
+                countryFlag = text("🇩🇪", 34f)
+                addView(countryFlag)
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { marginStart = dp(14) }
+                    countryName = text("Germany", 17f, textMain, bold = true)
+                    countrySub = text("آلمان  •  DE", 12.5f, textMuted).apply { setPadding(0, dp(3), 0, 0) }
+                    addView(countryName)
+                    addView(countrySub)
+                })
+                addView(text("›", 28f, accent, bold = true))
+            }
+            addView(countryRow)
+            addView(text(
+                "Tap to switch country. The HTTP/3 handshake goes through Psiphon in that " +
+                    "country, then traffic moves direct at full speed and the exit stays abroad. " +
+                    "Country availability can vary.",
+                12f, textMuted
+            ).apply { setPadding(0, dp(12), 0, 0) })
+        }))
+
+        // ---- gool NAT64 ----
+        root.addView(card(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sectionHeader("🛡️", "gool exit country", "NAT64 country for WireGuard-over-MASQUE"))
+            val labels = Settings.NAT64.map { v ->
+                when (v) {
+                    "Auto" -> "🌐 Auto"
+                    "off" -> "Off"
+                    else -> "${Settings.country(v)?.flag ?: ""} $v"
+                }
+            }
+            addView(chipGroup(labels, nat64Idx) { i ->
+                nat64Idx = i; saveSettings(); updateSummary()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+            })
+        }))
+
+        // ---- Advanced ----
+        root.addView(card(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sectionHeader("⚙️", "Advanced", "SNI, endpoint scan and obfuscation"))
+            val sniLayout = TextInputLayout(this@MainActivity).apply {
+                hint = "MASQUE SNI (blank = auto)"
+                boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+                boxBackgroundColor = surface2
+                setBoxCornerRadii(dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat())
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(16) }
+            }
+            sniEdit = TextInputEditText(this@MainActivity).apply {
+                setText(prefs.getString("sni", "") ?: "")
+                inputType = InputType.TYPE_CLASS_TEXT
+                isSingleLine = true
+                setTextColor(textMain)
+            }
+            sniLayout.addView(sniEdit)
+            addView(sniLayout)
+            addView(text("Endpoint scan", 13f, textMuted, bold = true).apply { setPadding(0, dp(16), 0, dp(8)) })
+            addView(chipGroup(Settings.SCAN, scanIdx) { i -> scanIdx = i; saveSettings() })
+            addView(text("Obfuscation (noize)", 13f, textMuted, bold = true).apply { setPadding(0, dp(16), 0, dp(8)) })
+            addView(chipGroup(Settings.NOIZE, noizeIdx) { i -> noizeIdx = i; saveSettings() })
+        }))
+
+        // ---- Log (collapsible) ----
+        root.addView(card(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { setLogExpanded(!logExpanded) }
+                addView(sectionHeader("📜", "Core log", "Live output from the Aether core").apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(MaterialButton(this@MainActivity).apply {
+                    text = "Copy"
+                    setOnClickListener {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Aether log", CoreState.snapshot()))
+                        Toast.makeText(this@MainActivity, "Log copied", Toast.LENGTH_SHORT).show()
+                    }
+                })
+                logChevron = text("›", 26f, accent, bold = true).apply { setPadding(dp(6), 0, 0, 0) }
+                addView(logChevron)
+            })
+            logText = TextView(this@MainActivity).apply {
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#A7F3D0"))
+                setTextIsSelectable(true)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+            }
+            logScroll = ScrollView(this@MainActivity).apply {
+                addView(logText)
+                background = rounded(Color.parseColor("#040A13"), 16, outline)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(280)
+                ).apply { topMargin = dp(14) }
+                visibility = View.GONE
+            }
+            addView(logScroll)
+        }))
+
+        // ---- Tip ----
+        root.addView(card(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sectionHeader(
+                "💡", "HyperOS tip",
+                "Enable Autostart for Aether and set battery usage to unrestricted, " +
+                    "or Android may refuse to start the VPN service."
+            ))
+        }))
+
+        root.addView(text("Aether core v2.5.0  •  AGPL-3.0  •  app 2.5.0-app3", 11.5f, textMuted).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(22), 0, 0)
+        })
+
+        setContentView(ScrollView(this).apply {
+            setBackgroundColor(bg)
+            fitsSystemWindows = true
+            addView(root)
+        })
+        updateCountryRow()
+        updateSummary()
+        updateState(force = true)
 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -132,20 +461,270 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun setLogExpanded(expanded: Boolean) {
+        logExpanded = expanded
+        logScroll.visibility = if (expanded) View.VISIBLE else View.GONE
+        logChevron.rotation = if (expanded) 90f else 0f
+        if (expanded) logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+    }
+
+    private fun updateCountryRow() {
+        val country = Settings.country(handshakeValue)
+        if (country != null) {
+            countryFlag.text = country.flag
+            countryName.text = country.nameEn
+            countrySub.text = "${country.nameFa}  •  ${country.code}"
+        } else {
+            countryFlag.text = "🌐"
+            countryName.text = "Custom proxy"
+            countrySub.text = handshakeValue
+        }
+    }
+
+    private fun updateSummary() {
+        val parts = mutableListOf(Settings.MODE_DESC[modeIdx])
+        if (useHandshake && modeIdx in setOf(0, 1, 4, 6)) {
+            val c = Settings.country(handshakeValue)
+            parts += if (c != null) "exit ${c.flag} ${c.nameEn}" else "handshake via custom proxy"
+        }
+        if (modeIdx == 4 && Settings.NAT64[nat64Idx] != "Auto") {
+            val v = Settings.NAT64[nat64Idx]
+            parts += "NAT64 ${Settings.country(v)?.flag ?: ""} $v"
+        }
+        summaryText.text = parts.joinToString("  •  ")
+    }
+
+    private fun showCountryPicker() {
+        val sheet = BottomSheetDialog(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(surface)
+            setPadding(dp(20), dp(18), dp(20), dp(20))
+        }
+        container.addView(text("Handshake country", 20f, textMain, bold = true))
+        container.addView(text(
+            "Psiphon egress country for the handshake — flag, name and code. " +
+                "Availability can vary; Germany (DE) is the proven default from Iran.",
+            12.5f, textMuted
+        ).apply { setPadding(0, dp(6), 0, dp(14)) })
+
+        val search = EditText(this).apply {
+            hint = "Search country…"
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+            setTextColor(textMain)
+            setHintTextColor(textMuted)
+            background = rounded(surface2, 16, outline)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        container.addView(search)
+
+        // null entry = custom proxy row, always first
+        var rows: List<Country?> = listOf(null) + Settings.HANDSHAKE_COUNTRIES
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = rows.size
+            override fun getItem(position: Int) = rows[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val country = rows[position]
+                val selected = country?.code?.equals(handshakeValue, ignoreCase = true) == true ||
+                    (country == null && Settings.country(handshakeValue) == null)
+                return LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    if (selected) background = rounded(Color.parseColor("#0E3A3A"), 16, accent)
+                    addView(text(country?.flag ?: "🌐", 30f).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
+                        gravity = Gravity.CENTER
+                    })
+                    addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            .apply { marginStart = dp(10) }
+                        addView(text(country?.nameEn ?: "Custom proxy…", 16f, textMain, bold = selected))
+                        addView(text(
+                            if (country != null) "${country.nameFa}  •  ${country.code}"
+                            else "socks5:// or http:// proxy address",
+                            12f, textMuted
+                        ).apply { setPadding(0, dp(3), 0, 0) })
+                    })
+                    if (selected) addView(text("✓", 20f, accent, bold = true))
+                }
+            }
+        }
+        val list = ListView(this).apply {
+            this.adapter = adapter
+            divider = null
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(520)
+            ).apply { topMargin = dp(12) }
+            setOnItemClickListener { _, _, position, _ ->
+                val country = rows[position]
+                sheet.dismiss()
+                if (country == null) {
+                    showCustomProxyDialog()
+                } else {
+                    handshakeValue = country.code
+                    useHandshake = true
+                    updateCountryRow()
+                    saveSettings()
+                    updateSummary()
+                }
+            }
+        }
+        container.addView(list)
+        search.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                val q = s?.toString()?.trim()?.lowercase().orEmpty()
+                rows = if (q.isEmpty()) {
+                    listOf(null) + Settings.HANDSHAKE_COUNTRIES
+                } else {
+                    Settings.HANDSHAKE_COUNTRIES.filter {
+                        it.nameEn.lowercase().contains(q) || it.nameFa.contains(q) ||
+                            it.code.lowercase() == q
+                    }
+                }
+                adapter.notifyDataSetChanged()
+            }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        sheet.setContentView(container)
+        sheet.show()
+    }
+
+    private fun showCustomProxyDialog() {
+        val input = EditText(this).apply {
+            hint = "socks5://127.0.0.1:1080"
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+            if (Settings.country(handshakeValue) == null) setText(handshakeValue)
+            setSelection(text.length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Custom handshake proxy")
+            .setMessage("Proxy URL used for the HTTP/3 handshake instead of a Psiphon country.")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isNotEmpty()) {
+                    handshakeValue = value
+                    useHandshake = true
+                    updateCountryRow()
+                    saveSettings()
+                    updateSummary()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun updateState(force: Boolean = false) {
+        val connected = CoreState.running && CoreState.status.startsWith("Connected")
+        val state = when {
+            connected -> 2
+            CoreState.running -> 1
+            else -> 0
+        }
+        statusText.text = CoreState.status
+        if (state == lastState && !force) return
+        lastState = state
+        when (state) {
+            2 -> {
+                statusPill.text = "●  Connected"
+                statusPill.setTextColor(accent)
+                heroLabel.text = "STOP"
+                heroLabel.setTextColor(onAccent)
+                heroIcon.setColorFilter(onAccent)
+                heroButton.background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR, intArrayOf(accent, accent2)
+                ).apply { shape = GradientDrawable.OVAL }
+                heroRing.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(2), accent)
+                }
+                heroRing.alpha = 0.55f
+                stopPulse()
+            }
+            1 -> {
+                statusPill.text = "●  Connecting"
+                statusPill.setTextColor(amber)
+                heroLabel.text = "STOP"
+                heroLabel.setTextColor(onAccent)
+                heroIcon.setColorFilter(onAccent)
+                heroButton.background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(amber, Color.parseColor("#F59E0B"))
+                ).apply { shape = GradientDrawable.OVAL }
+                heroRing.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(2), amber)
+                }
+                startPulse()
+            }
+            else -> {
+                statusPill.text = "●  Stopped"
+                statusPill.setTextColor(textMuted)
+                heroLabel.text = "CONNECT"
+                heroLabel.setTextColor(textMain)
+                heroIcon.setColorFilter(accent)
+                heroButton.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(surface2)
+                    setStroke(dp(2), accent)
+                }
+                heroRing.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(2), accent)
+                }
+                heroRing.alpha = 0.35f
+                stopPulse()
+            }
+        }
+    }
+
+    private fun startPulse() {
+        if (pulse?.isRunning == true) return
+        pulse = ObjectAnimator.ofPropertyValuesHolder(
+            heroRing,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.14f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.14f),
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0.65f, 0f)
+        ).apply {
+            duration = 1400
+            repeatCount = ObjectAnimator.INFINITE
+            interpolator = AccelerateDecelerateInterpolator()
+            start()
+        }
+    }
+
+    private fun stopPulse() {
+        pulse?.cancel()
+        pulse = null
+        heroRing.scaleX = 1f
+        heroRing.scaleY = 1f
+    }
+
     private fun saveSettings() {
+        if (!::sniEdit.isInitialized) return
         Settings.prefs(this).edit()
-            .putInt("mode", modeSpinner.selectedItemPosition)
-            .putBoolean("useHandshake", handshakeCheck.isChecked)
-            .putString("handshakeVia", handshakeEdit.text.toString().trim())
-            .putInt("nat64", nat64Spinner.selectedItemPosition)
+            .putInt("mode", modeIdx)
+            .putBoolean("useHandshake", useHandshake)
+            .putString("handshakeVia", handshakeValue.trim())
+            .putInt("nat64", nat64Idx)
             .putString("sni", sniEdit.text.toString().trim())
-            .putInt("scan", scanSpinner.selectedItemPosition)
-            .putInt("noize", noizeSpinner.selectedItemPosition)
+            .putInt("scan", scanIdx)
+            .putInt("noize", noizeIdx)
             .apply()
     }
 
     private fun startVpn() {
         saveSettings()
+        setLogExpanded(true)
         val prepare = VpnService.prepare(this)
         if (prepare != null) {
             @Suppress("DEPRECATION")
@@ -181,5 +760,10 @@ class MainActivity : Activity() {
         saveSettings()
         handler.removeCallbacks(ticker)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        stopPulse()
+        super.onDestroy()
     }
 }

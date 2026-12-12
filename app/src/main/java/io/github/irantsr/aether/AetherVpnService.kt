@@ -238,7 +238,7 @@ class AetherVpnService : VpnService() {
         val notification: Notification = Notification.Builder(this, channelId)
             .setContentTitle("Aether")
             .setContentText("VPN tunnel running")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_aether)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()

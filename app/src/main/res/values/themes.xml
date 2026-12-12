@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Aether" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#2DD4BF</item>
+        <item name="colorOnPrimary">#04211D</item>
+        <item name="colorPrimaryContainer">#0E3A3A</item>
+        <item name="colorOnPrimaryContainer">#99F6E4</item>
+        <item name="colorSecondary">#38BDF8</item>
+        <item name="colorTertiary">#A78BFA</item>
+        <item name="colorSurface">#0E1D31</item>
+        <item name="colorOnSurface">#E6F1FF</item>
+        <item name="colorSurfaceVariant">#16283F</item>
+        <item name="colorOnSurfaceVariant">#A9BFD9</item>
+        <item name="colorOutline">#2A425F</item>
+        <item name="android:windowBackground">@drawable/bg_gradient</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">#060D18</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>
