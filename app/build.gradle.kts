@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.irantsr.aether"
-        minSdk = 26
+        minSdk = 29
         targetSdk = 34
         versionCode = 1
         versionName = "2.5.0-app1"
