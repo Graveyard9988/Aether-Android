@@ -485,17 +485,7 @@ class MainActivity : AppCompatActivity() {
             addView(logScroll)
         }))
 
-        // ---- Tip ----
-        root.addView(card(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(sectionHeader(
-                "💡", "HyperOS tip",
-                "Enable Autostart for Aether and set battery usage to unrestricted, " +
-                    "or Android may refuse to start the VPN service."
-            ))
-        }))
-
-        root.addView(text("Aether core v2.5.0  •  AGPL-3.0  •  app 2.5.0-app4", 11.5f, textMuted).apply {
+        root.addView(text("Aether core v2.5.0  •  AGPL-3.0  •  app 2.5.0-app6", 11.5f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(22), 0, 0)
         })
