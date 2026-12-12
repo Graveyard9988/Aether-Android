@@ -41,7 +41,9 @@ class AetherVpnService : VpnService() {
         try {
             val prefs = Settings.prefs(this)
             val mode = prefs.getInt("mode", 0)
-            val handshakeVia = prefs.getString("handshakeVia", "DE")?.trim().orEmpty()
+            val handshakeVia = Settings.normalizeHandshake(
+                prefs.getString("handshakeVia", "DE")?.trim().orEmpty()
+            )
             val useHandshake = prefs.getBoolean("useHandshake", true)
             val nat64 = Settings.NAT64[prefs.getInt("nat64", 0)]
             val sni = prefs.getString("sni", "")?.trim().orEmpty()

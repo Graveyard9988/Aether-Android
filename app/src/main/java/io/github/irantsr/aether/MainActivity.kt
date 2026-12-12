@@ -210,7 +210,9 @@ class MainActivity : AppCompatActivity() {
         scanIdx = prefs.getInt("scan", 0).coerceIn(0, Settings.SCAN.size - 1)
         noizeIdx = prefs.getInt("noize", 0).coerceIn(0, Settings.NOIZE.size - 1)
         useHandshake = prefs.getBoolean("useHandshake", true)
-        handshakeValue = prefs.getString("handshakeVia", "DE")?.trim().orEmpty().ifEmpty { "DE" }
+        handshakeValue = Settings.normalizeHandshake(
+            prefs.getString("handshakeVia", "DE")?.trim().orEmpty()
+        ).ifEmpty { "DE" }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -391,7 +393,7 @@ class MainActivity : AppCompatActivity() {
                 when (v) {
                     "Auto" -> "🌐 Auto"
                     "off" -> "Off"
-                    else -> "${Settings.country(v)?.flag ?: ""} $v"
+                    else -> "${Settings.flag(v)} $v"
                 }
             }
             addView(chipGroup(labels, nat64Idx) { i ->
@@ -573,7 +575,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (modeIdx == 4 && Settings.NAT64[nat64Idx] != "Auto") {
             val v = Settings.NAT64[nat64Idx]
-            parts += "NAT64 ${Settings.country(v)?.flag ?: ""} $v"
+            parts += "NAT64 ${Settings.flag(v)} $v"
         }
         summaryText.text = parts.joinToString("  •  ")
     }
