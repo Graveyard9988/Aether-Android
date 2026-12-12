@@ -24,6 +24,7 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.BaseAdapter
 import android.widget.EditText
@@ -71,7 +72,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusPill: TextView
     private lateinit var statusText: TextView
     private lateinit var summaryText: TextView
-    private lateinit var heroButton: LinearLayout
+    private lateinit var heroButton: FrameLayout
     private lateinit var heroRing: View
     private lateinit var heroLabel: TextView
     private lateinit var heroIcon: ImageView
@@ -83,6 +84,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logScroll: ScrollView
     private lateinit var logChevron: TextView
     private var logExpanded = false
+    // Chat-style stickiness: follow new log lines only while the user is
+    // already at (or near) the bottom of the log; if he scrolled up to
+    // read, appended lines must not move anything.
+    private var logStickToBottom = true
     private var pulse: ObjectAnimator? = null
     private var lastState = -1
 
@@ -95,8 +100,18 @@ class MainActivity : AppCompatActivity() {
             val log = CoreState.snapshot()
             if (log.length != lastLogLength) {
                 lastLogLength = log.length
+                // Capture the user's place BEFORE the text (and therefore
+                // the log height) changes. Never use fullScroll() here:
+                // it moves focus to a descendant, and the outer page
+                // ScrollView then scrolls itself to reveal it — that is
+                // what yanked the whole screen on every new log line.
+                val stick = logStickToBottom
+                val keepY = logScroll.scrollY
                 logText.text = log
-                if (logExpanded) logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                if (logExpanded) afterLogLayout {
+                    if (stick) scrollLogToBottom()
+                    else logScroll.scrollTo(0, keepY)
+                }
             }
             handler.postDelayed(this, 500)
         }
@@ -242,24 +257,50 @@ class MainActivity : AppCompatActivity() {
             }
             alpha = 0.35f
         }
-        heroButton = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        heroButton = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(dp(148), dp(148), Gravity.CENTER)
             isClickable = true
             isFocusable = true
             setOnClickListener { if (CoreState.running) stopVpn() else startVpn() }
         }
+        // Icon + label as one column, centered in the circle by layout
+        // gravity (not by hoping wrap-content children measure as
+        // expected): the column is full-width and wrap-height, pinned to
+        // the vertical center; the icon is center-horizontal; the label
+        // is full-width with centered text. So the group's center is the
+        // circle's center in every state (CONNECT / STOP / connecting),
+        // whatever the label's measured width or the locale direction.
+        val heroContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
         heroIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_power)
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
         }
         heroLabel = text("CONNECT", 15f, textMain, bold = true).apply {
-            setPadding(0, dp(8), 0, 0)
+            gravity = Gravity.CENTER
+            textAlignment = View.TEXT_ALIGNMENT_CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             letterSpacing = 0.18f
+            // letterSpacing also adds space after the last letter, which
+            // shifts the visible word half that space to the left;
+            // padding the start by the full space cancels it exactly.
+            setPadding(dp(3), dp(8), 0, 0)
         }
-        heroButton.addView(heroIcon)
-        heroButton.addView(heroLabel)
+        heroContent.addView(heroIcon)
+        heroContent.addView(heroLabel)
+        heroButton.addView(heroContent)
         hero.addView(heroRing)
         hero.addView(heroButton)
         root.addView(hero)
@@ -417,10 +458,22 @@ class MainActivity : AppCompatActivity() {
                 typeface = Typeface.MONOSPACE
                 setTextColor(Color.parseColor("#A7F3D0"))
                 setTextIsSelectable(true)
+                // Selectable text is focusable by default; a focused log
+                // makes the outer page ScrollView scroll to keep it
+                // visible whenever its height changes (every new line).
+                isFocusable = false
+                isFocusableInTouchMode = false
                 setPadding(dp(14), dp(12), dp(14), dp(12))
             }
             logScroll = ScrollView(this@MainActivity).apply {
                 addView(logText)
+                isFocusable = false
+                isFocusableInTouchMode = false
+                // Track whether the user is at/near the log bottom; that
+                // alone decides whether new lines auto-scroll the log.
+                setOnScrollChangeListener { _, _, _, _, _ ->
+                    logStickToBottom = logAtBottom()
+                }
                 background = rounded(Color.parseColor("#040A13"), 16, outline)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(280)
@@ -440,7 +493,7 @@ class MainActivity : AppCompatActivity() {
             ))
         }))
 
-        root.addView(text("Aether core v2.5.0  •  AGPL-3.0  •  app 2.5.0-app3", 11.5f, textMuted).apply {
+        root.addView(text("Aether core v2.5.0  •  AGPL-3.0  •  app 2.5.0-app4", 11.5f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(22), 0, 0)
         })
@@ -462,10 +515,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setLogExpanded(expanded: Boolean) {
+        // Already in the requested state: do nothing, so e.g. pressing
+        // CONNECT with the log open never resets the user's scroll place.
+        if (expanded == logExpanded) return
         logExpanded = expanded
         logScroll.visibility = if (expanded) View.VISIBLE else View.GONE
         logChevron.rotation = if (expanded) 90f else 0f
-        if (expanded) logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+        if (expanded) {
+            logStickToBottom = true
+            afterLogLayout { scrollLogToBottom() }
+        }
+    }
+
+    /** True when the log is scrolled to (or within 64dp of) its bottom. */
+    private fun logAtBottom(): Boolean {
+        val child = logScroll.getChildAt(0) ?: return true
+        val maxScroll = child.height - logScroll.height
+        return maxScroll <= 0 || logScroll.scrollY >= maxScroll - dp(64)
+    }
+
+    /** Scrolls only the log itself; the outer page never moves. */
+    private fun scrollLogToBottom() {
+        val child = logScroll.getChildAt(0) ?: return
+        logScroll.scrollTo(0, (child.height - logScroll.height).coerceAtLeast(0))
+    }
+
+    /** Runs [action] once, after the next layout pass of the log. */
+    private fun afterLogLayout(action: () -> Unit) {
+        val observer = logScroll.viewTreeObserver
+        observer.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                val current = logScroll.viewTreeObserver
+                if (current.isAlive) current.removeOnGlobalLayoutListener(this)
+                action()
+            }
+        })
     }
 
     private fun updateCountryRow() {
