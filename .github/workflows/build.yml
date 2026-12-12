@@ -1,0 +1,99 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  AETHER_VERSION: v2.5.0
+  AETHER_ARM64_SHA256: 24e5ada7cab528da4c876c6686c3b67f3500a70e4a146139f18a620800c12c5f
+  HEV_VERSION: 2.21.0
+  HEV_AAR_SHA256: 1bbdf035cf1185bcff63a3c8396b4949cff8cf385023d3f4d16dff786902ad34
+  EXPECTED_CERT_SHA256: d6cc259e3ce5ab8613a318a200de36c985dc52fcfeb269892df9904192834bb7
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Fetch Aether core (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o aether.tar.gz "https://github.com/CluvexStudio/Aether/releases/download/${AETHER_VERSION}/aether-android-arm64.tar.gz"
+          curl -fsSL -o aether.tar.gz.sha256 "https://github.com/CluvexStudio/Aether/releases/download/${AETHER_VERSION}/aether-android-arm64.tar.gz.sha256"
+          echo "${AETHER_ARM64_SHA256}  aether.tar.gz" | sha256sum -c -
+          sha256sum -c aether.tar.gz.sha256 || grep -q "${AETHER_ARM64_SHA256}" aether.tar.gz.sha256
+          mkdir -p aether-extract && tar -xzf aether.tar.gz -C aether-extract
+          find aether-extract -type f | head -20
+          BIN="$(find aether-extract -type f -name aether | head -1)"
+          test -n "$BIN"
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          cp "$BIN" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libaether.so"
+          chmod +x "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libaether.so"
+          ls -l "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
+
+      - name: Fetch hev-socks5-tunnel AAR (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p app/libs
+          curl -fsSL -o app/libs/hev-socks5-tunnel.aar "https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_VERSION}/hev-socks5-tunnel.aar"
+          echo "${HEV_AAR_SHA256}  app/libs/hev-socks5-tunnel.aar" | sha256sum -c -
+
+      - name: Restore stable debug keystore
+        env:
+          DEBUG_KEYSTORE_PKCS12_B64: ${{ secrets.DEBUG_KEYSTORE_PKCS12_B64 }}
+        run: |
+          set -euo pipefail
+          test -n "$DEBUG_KEYSTORE_PKCS12_B64"
+          echo "$DEBUG_KEYSTORE_PKCS12_B64" | base64 -d > "$RUNNER_TEMP/debug-keystore.p12"
+          echo "DEBUG_KEYSTORE_FILE=$RUNNER_TEMP/debug-keystore.p12" >> "$GITHUB_ENV"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Verify APK signing certificate is the stable key
+        run: |
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk -name '*.apk' | head -1)"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --print-certs "$APK" | tee certs.txt
+          GOT="$(grep -i 'SHA-256 digest' certs.txt | head -1 | sed 's/.*: //' | tr -d ' :\r' | tr 'A-F' 'a-f')"
+          echo "cert sha256: $GOT"
+          test "$GOT" = "$EXPECTED_CERT_SHA256"
+          ls -l "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-android-arm64
+          path: ${{ env.APK }}
+
+      - name: Publish prerelease (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="Android VPN client for Aether ${AETHER_VERSION} core. arm64 debug build (stable signing). Enable Autostart on HyperOS/MIUI before first use."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" --prerelease --title "Aether Android $TAG" --notes "$NOTES"
+          fi

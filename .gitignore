@@ -1,0 +1,9 @@
+*.iml
+.gradle/
+build/
+app/build/
+app/libs/*.aar
+app/src/main/jniLibs/
+local.properties
+*.p12
+*.pem
