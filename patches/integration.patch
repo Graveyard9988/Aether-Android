@@ -1,0 +1,1146 @@
+diff --git a/aether/src/cli.rs b/aether/src/cli.rs
+index d4411d7..9141159 100644
+--- a/aether/src/cli.rs
++++ b/aether/src/cli.rs
+@@ -2,6 +2,8 @@ use std::env;
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum CliError {
++    #[error("--psiphon-tactics expects -1, 0 or 1, got {0}")]
++    BadPsiphonTactics(String),
+     #[error("{0} requires a value")]
+     MissingValue(String),
+     #[error("unknown option '{0}'\n\n{usage}", usage = USAGE)]
+@@ -236,7 +238,7 @@ MASQUE transport:
+                            has to reach the Cloudflare node this line reaches
+                            (from Iran, DE does). --exit-loc defaults to the
+                            region. It moves the outer hop of --gool and --mim
+-                           too, so their exit follows. Not with --h2 or -6
++                           too, so their exit follows. Not with --h2. NAT64 needs IPv4 targets
+   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
+                            networks, Iran's among them, cut a UDP flow they do
+                            not recognise after a dozen packets, and let one
+@@ -287,6 +289,7 @@ TLS:
+                            the :authority of the CONNECT request, stays
+                            cloudflareaccess.com. With --ech it is the name
+                            inside the encrypted ClientHello
++  --sni-check <names|auto> measure one real MASQUE connection per SNI and exit
+   --masque-sni-file <path> load one or more MASQUE SNI entries (domain, none, auto,
+                            or *.domain) from a newline- or comma-separated file;
+                            # starts a comment
+@@ -427,6 +430,10 @@ Tor:
+   --psiphon-mode <shape>   auto (default, let psiphon pick), cdn (only fronted
+                            meek through a cdn, for networks that block the rest)
+                            or direct (no fronting)
++  --psiphon-tactics <n>    -1 (default) leaves psiphon's tactics as the rest
++                           sets them: off behind a proxy and with cdn or
++                           direct, on otherwise. 0 turns them off and 1 on,
++                           whatever else is set, --psiphon-config included
+   --psiphon-config <path>  a psiphon json config of your own, laid over the
+                            built-in one. only needed to use different
+                            credentials or server list settings
+@@ -609,6 +616,7 @@ Environment variables:
+                                    --psiphon-only
+   AETHER_PSIPHON_CONFIG            --psiphon-config
+   AETHER_PSIPHON_MODE              --psiphon-mode
++  AETHER_PSIPHON_TACTICS           --psiphon-tactics
+   AETHER_PSIPHON_CDN_IPS           --psiphon-cdn-ips
+   AETHER_PSIPHON_CDN_SNI           --psiphon-cdn-sni
+   AETHER_PSIPHON_CDN_SETS          --psiphon-cdn-sets
+@@ -674,6 +682,7 @@ Environment variables:
+   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
+   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
+   AETHER_MASQUE_SNI                --masque-sni
++  AETHER_SNI_CHECK                 --sni-check
+   AETHER_MASQUE_SNI_FILE           --masque-sni-file
+   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
+   AETHER_INSECURE                  1 for --insecure
+@@ -898,6 +907,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
+             "--psiphon-http" => set("AETHER_PSIPHON_HTTP", next_value!()),
+             "--psiphon-region" => set("AETHER_PSIPHON_REGION", next_value!()),
+             "--psiphon-mode" => set("AETHER_PSIPHON_MODE", next_value!()),
++            "--psiphon-tactics" => set("AETHER_PSIPHON_TACTICS", next_value!()),
+             "--psiphon-cdn-ips" => set("AETHER_PSIPHON_CDN_IPS", next_value!()),
+             "--psiphon-cdn-sni" => set("AETHER_PSIPHON_CDN_SNI", next_value!()),
+             "--psiphon-cdn-sets" => set("AETHER_PSIPHON_CDN_SETS", next_value!()),
+@@ -982,6 +992,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
+             "--quic-migrate-secs" => set("AETHER_QUIC_MIGRATE_SECS", next_value!()),
+             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
+             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
++            "--sni-check" => set("AETHER_SNI_CHECK", next_value!()),
+             "--masque-sni-file" => set("AETHER_MASQUE_SNI_FILE", next_value!()),
+             "--ech" => set("AETHER_ECH", next_value!()),
+             "--ech-dns" => set("AETHER_ECH_DNS", next_value!()),
+diff --git a/aether/src/handoff.rs b/aether/src/handoff.rs
+index fb14b80..d4d2fe8 100644
+--- a/aether/src/handoff.rs
++++ b/aether/src/handoff.rs
+@@ -1,5 +1,5 @@
+ use std::collections::VecDeque;
+-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+ use std::sync::atomic::{AtomicU32, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+@@ -109,6 +109,8 @@ pub enum HandoffError {
+     BadNat64(String),
+     #[error("--handshake-via nat64: none of the configured NAT64 gateways are accepted by --exit-loc")]
+     NoMatchingNat64,
++    #[error("NAT64 handoff needs an IPv4 gateway, got {0}")]
++    Ipv6Peer(SocketAddr),
+     #[error("--handshake-via hands an HTTP/3 connection over to this line, so it does not work with --h2, --tor-reverse or --psiphon-reverse")]
+     NeedsHttp3,
+     #[error("--handshake-via hands an HTTP/3 connection over to this line, and {0} has none; use it with --masque, --gool or --mim")]
+@@ -117,10 +119,6 @@ pub enum HandoffError {
+     ProxyWithUpstream,
+     #[error("--handshake-via with a region starts psiphon there: {0}")]
+     NoPsiphon(String),
+-    #[error("--handshake-via needs an IPv4 gateway, and {0} is IPv6")]
+-    Ipv6Peer(SocketAddr),
+-    #[error("--handshake-via needs IPv4 gateways, so it does not work with -6")]
+-    Ipv6Only,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -174,12 +172,36 @@ pub(crate) fn enabled_for_hop(outer_hop: bool) -> bool {
+ }
+ 
+ pub(crate) fn takes(peer: &SocketAddr) -> bool {
+-    peer.is_ipv4() || via().is_none()
++    peer.is_ipv4() || !matches!(via(), Some(Via::Nat64(_)))
++}
++
++static NAT64_GIVEN_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++fn psiphon_can_stand_in(prefixes: &[crate::nat64::Prefix]) -> bool {
++    !prefixes.is_empty() && prefixes.iter().all(|prefix| prefix.country() == Some("DE"))
++}
++
++fn stand_in(via: Via, failures: u32, has_psiphon: bool) -> Via {
++    let Via::Nat64(prefixes) = &via else {
++        return via;
++    };
++    if !has_psiphon || !psiphon_can_stand_in(prefixes) {
++        return via;
++    }
++    if failures < 2 && !NAT64_GIVEN_UP.load(Ordering::Relaxed) {
++        return via;
++    }
++    if !NAT64_GIVEN_UP.swap(true, Ordering::Relaxed) {
++        log::warn!(
++            "[-] [handoff] neither German NAT64 carried the handshake; psiphon in DE takes it from here"
++        );
++    }
++    Via::Region("DE".to_string())
+ }
+ 
+ pub(crate) fn startup_budget(default: Duration) -> Duration {
+     let helper = match via() {
+         Some(Via::Region(_)) => crate::psiphon::ready_timeout(),
++        Some(Via::Nat64(ref p)) if psiphon_can_stand_in(p) && crate::psiphon::binary().is_some() => crate::psiphon::ready_timeout(),
+         Some(Via::Proxy(_) | Via::Nat64(_)) => Duration::ZERO,
+         None => return default,
+     };
+@@ -208,18 +230,6 @@ pub(crate) fn check_setting() -> Result<()> {
+         }
+         _ => {}
+     }
+-    let named = crate::settings::var("AETHER_PEER")
+-        .ok()
+-        .and_then(|peer| peer.trim().parse::<SocketAddr>().ok());
+-    let outer = crate::modes::endpoints::mim_endpoints_from_env()?.outer;
+-    if let Some(peer) = named.into_iter().chain(outer).find(SocketAddr::is_ipv6) {
+-        return Err(HandoffError::Ipv6Peer(peer).into());
+-    }
+-    let ip = crate::settings::var("AETHER_IP").unwrap_or_default();
+-    if crate::prober::IpScan::parse(&ip) == crate::prober::IpScan::V6 {
+-        return Err(HandoffError::Ipv6Only.into());
+-    }
+-    crate::settings::set("AETHER_IP", "v4");
+     if crate::settings::var("AETHER_MASQUE_HTTP2").is_err() {
+         crate::settings::set("AETHER_MASQUE_HTTP2", "0");
+     }
+@@ -271,6 +281,19 @@ fn helper_slot() -> &'static tokio::sync::Mutex<Option<Helper>> {
+     SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
+ }
+ 
++// Only release a locally owned helper after the outer tunnel passed exit policy.
++// Keep the default warm cache for callers that prefer faster reconnects.
++pub(crate) async fn release_after_settle() {
++    if matches!(via(), Some(Via::Region(_)))
++        && std::env::var("AETHER_RELEASE_HELPER").as_deref() == Ok("1")
++    {
++        let retired = helper_slot().lock().await.take();
++        if retired.is_some() {
++            log::info!("[handoff] releasing idle helper");
++        }
++    }
++}
++
+ pub(crate) struct Session(());
+ 
+ pub(crate) fn session() -> Session {
+@@ -290,6 +313,7 @@ static BEFORE_THE_MOVE: AtomicU32 = AtomicU32::new(0);
+ static LAST_BOOTSTRAP: Mutex<Option<SocketAddr>> = Mutex::new(None);
+ 
+ pub(crate) fn forget() {
++    NAT64_GIVEN_UP.store(false, Ordering::Relaxed);
+     FAILURES.store(0, Ordering::Relaxed);
+     BEFORE_THE_MOVE.store(0, Ordering::Relaxed);
+     *LAST_BOOTSTRAP.lock() = None;
+@@ -409,6 +433,108 @@ fn parse_ipv4_udp(pkt: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, &[u8])> {
+     ))
+ }
+ 
++fn build_ipv6_udp(
++    src_ip: Ipv6Addr,
++    src_port: u16,
++    dst_ip: Ipv6Addr,
++    dst_port: u16,
++    payload: &[u8],
++) -> Vec<u8> {
++    let udp_len = (8 + payload.len()) as u16;
++    let mut pkt = vec![0u8; 40 + udp_len as usize];
++    pkt[0] = 0x60;
++    pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
++    pkt[6] = 17;
++    pkt[7] = 64;
++    pkt[8..24].copy_from_slice(&src_ip.octets());
++    pkt[24..40].copy_from_slice(&dst_ip.octets());
++
++    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
++    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
++    pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
++    pkt[48..].copy_from_slice(payload);
++
++    let mut pseudo = Vec::with_capacity(40 + udp_len as usize);
++    pseudo.extend_from_slice(&src_ip.octets());
++    pseudo.extend_from_slice(&dst_ip.octets());
++    pseudo.extend_from_slice(&u32::from(udp_len).to_be_bytes());
++    pseudo.extend_from_slice(&[0, 0, 0, 17]);
++    pseudo.extend_from_slice(&pkt[40..]);
++    let mut ucsum = ip_checksum(&pseudo);
++    if ucsum == 0 {
++        ucsum = 0xffff;
++    }
++    pkt[46..48].copy_from_slice(&ucsum.to_be_bytes());
++    pkt
++}
++
++fn parse_ipv6_udp(pkt: &[u8]) -> Option<(Ipv6Addr, u16, Ipv6Addr, u16, &[u8])> {
++    if pkt.len() < 48 || (pkt[0] >> 4) != 6 || pkt[6] != 17 {
++        return None;
++    }
++    let src_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).ok()?);
++    let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).ok()?);
++    let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
++    let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
++    let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
++    if udp_len < 8 || pkt.len() < 40 + udp_len {
++        return None;
++    }
++    Some((src_ip, src_port, dst_ip, dst_port, &pkt[48..40 + udp_len]))
++}
++
++/// The QUIC packets of the handshake inside the bootstrap tunnel, which carries IP packets: from this side's address
++/// in the tunnel, of the gateway's family, to the gateway.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum BootstrapPath {
++    V4(SocketAddrV4, SocketAddrV4),
++    V6(SocketAddrV6, SocketAddrV6),
++}
++
++impl BootstrapPath {
++    fn local(&self) -> SocketAddr {
++        match *self {
++            BootstrapPath::V4(local, _) => SocketAddr::V4(local),
++            BootstrapPath::V6(local, _) => SocketAddr::V6(local),
++        }
++    }
++
++    fn wrap(&self, payload: &[u8]) -> Vec<u8> {
++        match *self {
++            BootstrapPath::V4(local, gateway) => build_ipv4_udp(
++                *local.ip(),
++                local.port(),
++                *gateway.ip(),
++                gateway.port(),
++                payload,
++            ),
++            BootstrapPath::V6(local, gateway) => build_ipv6_udp(
++                *local.ip(),
++                local.port(),
++                *gateway.ip(),
++                gateway.port(),
++                payload,
++            ),
++        }
++    }
++
++    fn reply<'a>(&self, pkt: &'a [u8]) -> Option<&'a [u8]> {
++        let (from_gateway, payload) = match *self {
++            BootstrapPath::V4(local, gateway) => {
++                let (src, sp, _, dp, payload) = parse_ipv4_udp(pkt)?;
++                let from = src == *gateway.ip() && sp == gateway.port() && dp == local.port();
++                (from, payload)
++            }
++            BootstrapPath::V6(local, gateway) => {
++                let (src, sp, _, dp, payload) = parse_ipv6_udp(pkt)?;
++                let from = src == *gateway.ip() && sp == gateway.port() && dp == local.port();
++                (from, payload)
++            }
++        };
++        from_gateway.then_some(payload)
++    }
++}
++
+ fn build_padded_dns_probe(local_v4: Ipv4Addr, target_ip_len: usize) -> Vec<u8> {
+     let mut dns = Vec::with_capacity(target_ip_len);
+     let tx_id: u16 = rand::rng().random();
+@@ -507,15 +633,12 @@ impl BootstrapLink {
+ 
+     async fn send_quic(
+         &self,
+-        local_ipv4: Ipv4Addr,
+-        inner_port: u16,
+-        peer_v4: Ipv4Addr,
+-        peer_port: u16,
++        path: &BootstrapPath,
+         payload: &[u8],
+     ) -> bool {
+         match self {
+             Self::H2(h2) => {
+-                let ip_pkt = build_ipv4_udp(local_ipv4, inner_port, peer_v4, peer_port, payload);
++                let ip_pkt = path.wrap(payload);
+                 h2.outbound_tx.send(ip_pkt).await.is_ok()
+             }
+             Self::RawUdp(udp) => udp
+@@ -528,17 +651,13 @@ impl BootstrapLink {
+ 
+     async fn recv_quic(
+         &mut self,
+-        peer_v4: Ipv4Addr,
+-        peer_port: u16,
+-        inner_port: u16,
++        path: &BootstrapPath,
+     ) -> Option<Vec<u8>> {
+         match self {
+             Self::H2(h2) => loop {
+                 let ip_pkt = h2.inbound_rx.recv().await?;
+-                if let Some((src, sp, _, dp, payload)) = parse_ipv4_udp(&ip_pkt) {
+-                    if src == peer_v4 && sp == peer_port && dp == inner_port {
+-                        return Some(payload.to_vec());
+-                    }
++                if let Some(payload) = path.reply(&ip_pkt) {
++                    return Some(payload.to_vec());
+                 }
+             },
+             Self::RawUdp(udp) => loop {
+@@ -871,7 +990,7 @@ async fn open_bootstrap_nat64_udp(
+     *LAST_BOOTSTRAP.lock() = Some(target);
+     quic::log_or_debug(
+         cfg.quiet,
+-        format!("[handoff] raw-UDP NAT64 bootstrap via {target} (no middle H2 tunnel)"),
++        format!("[handoff] raw-UDP NAT64 bootstrap via {}", match target.ip() { IpAddr::V6(ip) => crate::nat64::name_of(ip), _ => target.to_string() }),
+     );
+     Ok(BootstrapUdp {
+         _carrier: Some(carrier),
+@@ -894,6 +1013,9 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
+ 
+     let mut last_err = AetherError::Masque("handoff: no bootstrap tunnel came up".into());
+     for (idx, h2_peer) in candidates.into_iter().enumerate() {
++        if let (Via::Nat64(_), IpAddr::V6(ip)) = (via, h2_peer.ip()) {
++            log::info!("[handoff] using {}", crate::nat64::name_of(ip));
++        }
+         let (chans, internals) = quic::channels();
+         let (ready_tx, ready_rx) = oneshot::channel();
+         let h2_cfg = H2TunnelConfig {
+@@ -1117,14 +1239,12 @@ pub(crate) async fn run(
+     let Some(via) = via() else {
+         return quic::run(cfg, internals, addr_tx, ready_tx).await;
+     };
+-    if cfg.peer.is_ipv6() {
+-        return Err(HandoffError::Ipv6Peer(cfg.peer).into());
+-    }
+     if crate::upstream::configured().is_some_and(|u| u.kind == crate::upstream::Kind::Http) {
+         return Err(AetherError::from(
+             crate::upstream::UpstreamError::UdpNeedsSocks5,
+         ));
+     }
++    let via = stand_in(via, FAILURES.load(Ordering::Relaxed), crate::psiphon::binary().is_some());
+     wait_before_retry(&via).await;
+     let mut migrated = false;
+     let bootstrap_res = match &via {
+@@ -1182,18 +1302,17 @@ async fn run_with_bootstrap(
+     migrated: &mut bool,
+ ) -> Result<()> {
+     let peer = cfg.peer;
+-    let peer_v4 = match peer.ip() {
+-        IpAddr::V4(v4) => v4,
+-        IpAddr::V6(_) => {
+-            return Err(AetherError::Masque(
+-                "handoff: the gateway must be IPv4".into(),
+-            ));
+-        }
+-    };
+-    let peer_port = peer.port();
+     let quiet = cfg.quiet;
+     let inner_port: u16 = 40_000 + (rand::rng().random::<u16>() % 20_000);
+-    let logical_local = SocketAddr::V4(SocketAddrV4::new(cfg.local_ipv4, inner_port));
++    let path = match peer {
++        SocketAddr::V4(gateway) => {
++            BootstrapPath::V4(SocketAddrV4::new(cfg.local_ipv4, inner_port), gateway)
++        }
++        SocketAddr::V6(gateway) => {
++            BootstrapPath::V6(SocketAddrV6::new(cfg.local_ipv6.split('/').next().and_then(|v| v.parse().ok()).ok_or_else(|| AetherError::Masque("missing IPv6 tunnel address".into()))?, inner_port, 0, 0), gateway)
++        }
++    };
++    let logical_local = path.local();
+ 
+     let mut config = tls::build_config(&TlsParams {
+         cert_pem: &cfg.cert_pem,
+@@ -1238,7 +1357,7 @@ async fn run_with_bootstrap(
+     while Instant::now() < hs_deadline && !connect_200 {
+         while let Ok((w, _)) = conn.send(&mut tx_out_buf[..bootstrap_tx_cap]) {
+             if !bootstrap
+-                .send_quic(cfg.local_ipv4, inner_port, peer_v4, peer_port, &tx_out_buf[..w])
++                .send_quic(&path, &tx_out_buf[..w])
+                 .await
+             {
+                 bootstrap.close_gracefully().await;
+@@ -1252,7 +1371,7 @@ async fn run_with_bootstrap(
+             .timeout()
+             .unwrap_or(Duration::from_millis(30))
+             .min(Duration::from_millis(50));
+-        match tokio::time::timeout(wait, bootstrap.recv_quic(peer_v4, peer_port, inner_port)).await
++        match tokio::time::timeout(wait, bootstrap.recv_quic(&path)).await
+         {
+             Ok(Some(mut payload)) => {
+                 let _ = conn.recv(
+@@ -1357,7 +1476,7 @@ async fn run_with_bootstrap(
+         while Instant::now() < settle_deadline && !settled {
+             while let Ok((w, _)) = conn.send(&mut tx_out_buf[..bootstrap_tx_cap]) {
+                 if !bootstrap
+-                    .send_quic(cfg.local_ipv4, inner_port, peer_v4, peer_port, &tx_out_buf[..w])
++                    .send_quic(&path, &tx_out_buf[..w])
+                     .await
+                 {
+                     break;
+@@ -1367,7 +1486,7 @@ async fn run_with_bootstrap(
+                 .timeout()
+                 .unwrap_or(Duration::from_millis(30))
+                 .min(Duration::from_millis(50));
+-            match tokio::time::timeout(wait, bootstrap.recv_quic(peer_v4, peer_port, inner_port))
++            match tokio::time::timeout(wait, bootstrap.recv_quic(&path))
+                 .await
+             {
+                 Ok(Some(mut payload)) => {
+@@ -1481,7 +1600,7 @@ async fn run_with_bootstrap(
+                         }
+                     }
+                 }
+-                bs_pkt = bootstrap.recv_quic(peer_v4, peer_port, inner_port), if bootstrap_open => {
++                bs_pkt = bootstrap.recv_quic(&path), if bootstrap_open => {
+                     match bs_pkt {
+                         Some(mut payload) => {
+                             let _ = conn.recv(&mut payload, quiche::RecvInfo { from: peer, to: logical_local });
+@@ -1722,7 +1841,7 @@ mod nat64_route_tests {
+ 
+     #[test]
+     fn nat64_via_parsing_supports_countries_and_custom_prefixes() {
+-        assert_eq!(nat64("nat64").len(), 5);
++        assert_eq!(nat64("nat64").len(), 6);
+         assert_eq!(nat64("NAT64:auto"), nat64("nat64"));
+         assert_eq!(nat64("nat64:de").len(), 2);
+         assert_eq!(nat64("nat64:NL,GB").len(), 2);
+diff --git a/aether/src/lib.rs b/aether/src/lib.rs
+index 7f9a1b6..01d935c 100644
+--- a/aether/src/lib.rs
++++ b/aether/src/lib.rs
+@@ -254,6 +254,10 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
+         return register_identities(wanted, &base_config).await;
+     }
+ 
++    if let Some(list) = modes::snicheck::requested() {
++        return modes::snicheck::run(&list, &base_config).await;
++    }
++
+     let listen: SocketAddr = match crate::settings::var("AETHER_SOCKS") {
+         Ok(value) if !value.trim().is_empty() => value
+             .trim()
+diff --git a/aether/src/modes/masque.rs b/aether/src/modes/masque.rs
+index 0c21aea..f2cdb35 100644
+--- a/aether/src/modes/masque.rs
++++ b/aether/src/modes/masque.rs
+@@ -4,7 +4,8 @@ use std::time::Instant;
+ 
+ use super::{
+     count_tunnel_end, exit_policy_guard, masque_tunnel_mtu, noize_config, noize_profile,
+-    parse_local_v4, scan_settings_from_env, team_endpoint, Listeners, TunnelError, TunnelExit,
++    parse_local_v4, scan_settings_from_env, team_endpoint, Listeners, TunnelError,
++    TunnelExit,
+ };
+ use crate::error::{AetherError, Result};
+ use crate::modes::gool::run_gool_tunnel;
+@@ -1043,6 +1044,9 @@ pub(crate) async fn run_masque_tunnel_with_peers(
+ 
+     let policy = exitloc::Policy::from_env();
+     exitloc::settle(&hop.stack, &policy, "masque").await?;
++    if !h2 && !hop.exit.is_finished() {
++        crate::handoff::release_after_settle().await;
++    }
+ 
+     if let Some(ref tun_guard) = hop.tun_guard {
+         tun_guard.activate_routes(dial.ip())?;
+diff --git a/aether/src/modes/mod.rs b/aether/src/modes/mod.rs
+index 2c6d7da..4bd0cd7 100644
+--- a/aether/src/modes/mod.rs
++++ b/aether/src/modes/mod.rs
+@@ -2,6 +2,7 @@ pub mod endpoints;
+ pub mod gool;
+ pub mod masque;
+ pub mod mim;
++pub(crate) mod snicheck;
+ pub mod wireguard;
+ 
+ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+diff --git a/aether/src/modes/snicheck.rs b/aether/src/modes/snicheck.rs
+new file mode 100644
+index 0000000..f7fffe4
+--- /dev/null
++++ b/aether/src/modes/snicheck.rs
+@@ -0,0 +1,159 @@
++//! `--sni-check`: one real MASQUE connection per server name, so a client can show which names
++//! this network lets through and how long each takes. Nothing is served and nothing is kept.
++
++use std::net::SocketAddr;
++use std::time::{Duration, Instant};
++
++use super::*;
++use crate::tunnelping::{masque_http_ping, MasquePingParams};
++use crate::{lastconn, quic, sni, tls};
++
++const ATTEMPT: Duration = Duration::from_secs(7);
++const PEERS_PER_NAME: usize = 2;
++const FALLBACK_PEERS: &[&str] = &[
++    "162.159.198.2:443",
++    "162.159.198.1:443",
++    "162.159.199.2:443",
++];
++
++pub(crate) fn requested() -> Option<String> {
++    crate::settings::var("AETHER_SNI_CHECK")
++        .ok()
++        .map(|value| value.trim().to_string())
++        .filter(|value| !value.is_empty())
++}
++
++fn names_of(list: &str) -> Result<Vec<String>> {
++    Ok(match sni::parse(list)? {
++        sni::Setting::Auto => sni::POOL.iter().map(|name| name.to_string()).collect(),
++        sni::Setting::Names(names) => names,
++    })
++}
++
++fn candidate_peers(pinned: Option<&str>, cached: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
++    if let Some(pinned) = pinned.map(str::trim).filter(|value| !value.is_empty()) {
++        let peer = pinned
++            .parse()
++            .map_err(|_| AetherError::from(TunnelError::BadPeer(pinned.to_string())))?;
++        return Ok(vec![peer]);
++    }
++    let mut peers: Vec<SocketAddr> = Vec::new();
++    for peer in cached
++        .into_iter()
++        .take(2)
++        .chain(FALLBACK_PEERS.iter().filter_map(|peer| peer.parse().ok()))
++    {
++        if !peers.contains(&peer) {
++            peers.push(peer);
++        }
++    }
++    Ok(peers)
++}
++
++pub(crate) async fn run(list: &str, base_config: &str) -> Result<()> {
++    let names = names_of(list)?;
++    let config_path = crate::provision::masque_config_path(base_config);
++    let identity = crate::provision::load_or_provision_masque(&config_path).await?;
++    let ech = masque::resolve_ech().await?;
++    let _session = tls::EchSession::start(ech.clone());
++
++    let carrier = if masque_h2::enabled() {
++        lastconn::CARRIER_MASQUE_H2
++    } else {
++        lastconn::CARRIER_MASQUE_H3
++    };
++    let cached = lastconn::load(&crate::provision::lastconn_path(&config_path))
++        .map(|last| lastconn::usable_peers(&last, carrier))
++        .unwrap_or_default();
++    let peers = candidate_peers(crate::settings::var("AETHER_PEER").ok().as_deref(), cached)?;
++    let opener = crate::opener::current()?;
++    let noize = noize_config();
++
++    log::info!("[sni-check] start {}", names.len());
++    // Every name starts at the gateway that answered last, so one dead address does not cost
++    // each of them a timeout.
++    let mut first = 0;
++    for name in names {
++        let mut answered = None;
++        for step in 0..peers.len().min(PEERS_PER_NAME) {
++            let at = (first + step) % peers.len();
++            let params = MasquePingParams {
++                peer: peers[at],
++                sni: name.clone(),
++                opener,
++                authority: quic::default_authority().to_string(),
++                path: quic::default_path().to_string(),
++                cert_pem: identity.cert_pem.clone(),
++                key_pem: identity.key_pem.clone(),
++                ech_config_list: ech.clone(),
++                noize: noize.clone(),
++                local_ipv4: parse_local_v4(&identity.ipv4),
++                local_ipv4_str: identity.ipv4.clone(),
++                local_ipv6_str: identity.ipv6.clone(),
++            };
++            let started = Instant::now();
++            match masque_http_ping(&params, ATTEMPT).await {
++                Ok(_) => {
++                    answered = Some(started.elapsed());
++                    first = at;
++                    break;
++                }
++                Err(e) => log::debug!("[sni-check] {name} via {}: {e}", peers[at]),
++            }
++        }
++        match answered {
++            Some(took) => log::info!("[sni-check] ok {name} {}", took.as_millis()),
++            None => log::info!("[sni-check] fail {name}"),
++        }
++    }
++    log::info!("[sni-check] done");
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn at(text: &str) -> SocketAddr {
++        text.parse().unwrap()
++    }
++
++    #[test]
++    fn auto_checks_the_whole_pool_and_a_list_only_its_names() {
++        assert_eq!(names_of("auto").unwrap().len(), sni::POOL.len());
++        assert_eq!(
++            names_of("a.example.com,b.example.com").unwrap(),
++            vec!["a.example.com", "b.example.com"]
++        );
++        assert!(names_of("1.1.1.1").is_err());
++    }
++
++    #[test]
++    fn a_pinned_peer_is_the_only_one() {
++        let peers = candidate_peers(Some("192.0.2.1:443"), vec![at("192.0.2.2:443")]).unwrap();
++        assert_eq!(peers, vec![at("192.0.2.1:443")]);
++        assert!(candidate_peers(Some("nonsense"), Vec::new()).is_err());
++    }
++
++    #[test]
++    fn the_last_gateways_come_first_and_none_twice() {
++        let peers = candidate_peers(
++            None,
++            vec![
++                at("162.159.198.1:443"),
++                at("192.0.2.2:443"),
++                at("192.0.2.3:443"),
++            ],
++        )
++        .unwrap();
++        assert_eq!(
++            peers,
++            vec![
++                at("162.159.198.1:443"),
++                at("192.0.2.2:443"),
++                at("162.159.198.2:443"),
++                at("162.159.199.2:443"),
++            ]
++        );
++    }
++}
+diff --git a/aether/src/nat64.rs b/aether/src/nat64.rs
+index 9045796..6f0c2c5 100644
+--- a/aether/src/nat64.rs
++++ b/aether/src/nat64.rs
+@@ -67,25 +67,6 @@ const PUBLIC: [&[Prefix]; 3] = [
+     ],
+ ];
+ 
+-/// NAT64 gateways ordered for `--handshake-via nat64` (DE first for FRA PoP
+-/// co-location, followed by NL, FI, GB).
+-const FOR_HANDSHAKE: [Prefix; 5] = [
+-    Prefix::public(
+-        "DE",
+-        Ipv6Addr::new(0x2a01, 0x4f8, 0xc2c, 0x123f, 0x64, 5, 0, 0),
+-    ),
+-    Prefix::public(
+-        "DE",
+-        Ipv6Addr::new(0x2001, 0x67c, 0x2960, 0x6464, 0, 0, 0, 0),
+-    ),
+-    Prefix::public("NL", Ipv6Addr::new(0x2a00, 0x1098, 0x2b, 0, 0, 1, 0, 0)),
+-    Prefix::public(
+-        "FI",
+-        Ipv6Addr::new(0x2a01, 0x4f9, 0xc010, 0x3f02, 0x64, 0, 0, 0),
+-    ),
+-    Prefix::public("GB", Ipv6Addr::new(0x2a00, 0x1098, 0x2c, 0, 0, 5, 0, 0)),
+-];
+-
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum Setting {
+     Auto,
+@@ -158,10 +139,92 @@ fn country_of(net: Ipv6Addr) -> Option<&'static str> {
+         .and_then(|prefix| prefix.country)
+ }
+ 
++fn parse_prefix(text: &str) -> Option<Ipv6Addr> {
++    let (addr, len) = text.split_once('/').unwrap_or((text, "96"));
++    if len.trim() != "96" {
++        return None;
++    }
++    let addr = addr.trim().trim_start_matches('[').trim_end_matches(']');
++    let net: Ipv6Addr = addr.parse().ok()?;
++    Some(Ipv6Addr::from(u128::from(net) & !0xffff_ffff))
++}
++
++pub fn prefixes(setting: &Setting, policy: Option<&Policy>, seed: &str) -> Vec<Prefix> {
++    order(setting, policy, spread(seed), last_good())
++}
++
++/// The NAT64s a handshake can leave through. `auto` takes them in this order: the
++/// Dutch, Finnish and British ones first as they are the ones seen to carry a
++/// handshake, the German ones after them.
++const FOR_HANDSHAKE: [Prefix; 10] = [
++    Prefix::public("NL", Ipv6Addr::new(0x2a00, 0x1098, 0x2b, 0, 0, 1, 0, 0)),
++    Prefix::public(
++        "FI",
++        Ipv6Addr::new(0x2a01, 0x4f9, 0xc010, 0x3f02, 0x64, 0, 0, 0),
++    ),
++    Prefix::public(
++        "FI",
++        Ipv6Addr::new(0x2001, 0x67c, 0x2b0, 0xdb32, 0, 1, 0, 0),
++    ),
++    Prefix::public("GB", Ipv6Addr::new(0x2a00, 0x1098, 0x2c, 0, 0, 5, 0, 0)),
++    Prefix::public(
++        "DE",
++        Ipv6Addr::new(0x2001, 0x67c, 0x2960, 0x6464, 0, 0, 0, 0),
++    ),
++    Prefix::public(
++        "DE",
++        Ipv6Addr::new(0x2a01, 0x4f8, 0xc2c, 0x123f, 0x64, 0, 0, 0),
++    ),
++    // Far from the lines this is for, or a test lab: only when asked for by name.
++    Prefix::public("US", Ipv6Addr::new(0x2602, 0xfc59, 0x11, 0x64, 0, 0, 0, 0)),
++    Prefix::public("US", Ipv6Addr::new(0x2602, 0xfc59, 0xb0, 0x64, 0, 0, 0, 0)),
++    Prefix::public(
++        "SI",
++        Ipv6Addr::new(0x2001, 0x67c, 0x27e4, 0x1064, 0, 0, 0, 0),
++    ),
++    Prefix::public(
++        "SI",
++        Ipv6Addr::new(0x2001, 0x67c, 0x27e4, 0x642, 0, 0, 0, 0),
++    ),
++];
++
++const NOT_IN_AUTO: [&str; 2] = ["US", "SI"];
++
++/// Which NAT64 an address was reached through, in words a log can keep: the
++/// addresses themselves are often blanked out of one.
++pub(crate) fn name_of(address: Ipv6Addr) -> String {
++    let net = Ipv6Addr::from(u128::from(address) & !0xffff_ffff);
++    let parts = net.segments();
++    let run_by = match (parts[0], parts[1], parts[2]) {
++        (0x2001, 0x67c, 0x2960) => "level66",
++        (0x2001, 0x67c, 0x2b0) => "trex",
++        (0x2001, 0x67c, 0x27e4) => "go6lab",
++        (0x2602, 0xfc59, _) => "ztvi",
++        (0x2a00, 0x1098, _) | (0x2a01, 0x4f8, _) | (0x2a01, 0x4f9, _) => "nat64.net",
++        _ => "given",
++    };
++    let country = FOR_HANDSHAKE
++        .iter()
++        .find(|prefix| prefix.net == net)
++        .and_then(|prefix| prefix.country)
++        .unwrap_or("??");
++    format!("{country} {run_by}")
++}
++
++/// The NAT64s `--handshake-via nat64:<spec>` names: nothing or `auto` for all of
++/// [`FOR_HANDSHAKE`], or countries and `/96` prefixes separated by commas.
+ pub(crate) fn for_handshake(spec: &str) -> Result<Vec<Prefix>> {
+     let spec = spec.trim();
+     if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
+-        return Ok(FOR_HANDSHAKE.to_vec());
++        return Ok(FOR_HANDSHAKE
++            .iter()
++            .copied()
++            .filter(|prefix| {
++                !prefix
++                    .country
++                    .is_some_and(|code| NOT_IN_AUTO.contains(&code))
++            })
++            .collect());
+     }
+     let mut picked: Vec<Prefix> = Vec::new();
+     for item in spec.split(',').map(str::trim) {
+@@ -200,20 +263,6 @@ pub(crate) fn for_handshake(spec: &str) -> Result<Vec<Prefix>> {
+     Ok(picked)
+ }
+ 
+-fn parse_prefix(text: &str) -> Option<Ipv6Addr> {
+-    let (addr, len) = text.split_once('/').unwrap_or((text, "96"));
+-    if len.trim() != "96" {
+-        return None;
+-    }
+-    let addr = addr.trim().trim_start_matches('[').trim_end_matches(']');
+-    let net: Ipv6Addr = addr.parse().ok()?;
+-    Some(Ipv6Addr::from(u128::from(net) & !0xffff_ffff))
+-}
+-
+-pub fn prefixes(setting: &Setting, policy: Option<&Policy>, seed: &str) -> Vec<Prefix> {
+-    order(setting, policy, spread(seed), last_good())
+-}
+-
+ pub fn remember(prefix: &Prefix) {
+     if let Ok(mut good) = LAST_GOOD.lock() {
+         *good = Some(prefix.net);
+diff --git a/aether/src/netstack.rs b/aether/src/netstack.rs
+index 9cc6bdb..097c93c 100644
+--- a/aether/src/netstack.rs
++++ b/aether/src/netstack.rs
+@@ -56,7 +56,22 @@ const MAX_RECV_CHUNKS: usize = 128;
+ const COALESCE_CHUNK_BYTES: usize = 64 * 1024;
+ const BACKPRESSURE_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
+ const DROP_REPORT_STEP: usize = 512;
+-const MAX_IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(250);
++const DEFAULT_IDLE_TICK_MS: u64 = 250;
++
++/// The longest the netstack sleeps while connections are open but quiet.
++/// `AETHER_NETSTACK_IDLE_TICK_MS` (50..=2000) lets a battery saver stretch it;
++/// every real event (inbound packet, command, data) still wakes the loop at once.
++fn max_idle_tick() -> std::time::Duration {
++    std::time::Duration::from_millis(idle_tick_ms_of(
++        crate::settings::var("AETHER_NETSTACK_IDLE_TICK_MS").ok().as_deref(),
++    ))
++}
++
++fn idle_tick_ms_of(value: Option<&str>) -> u64 {
++    value
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .map_or(DEFAULT_IDLE_TICK_MS, |v| v.clamp(50, 2000))
++}
+ 
+ const ORPHAN_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
+ const MIN_DYNAMIC_MTU_V4: usize = 576;
+@@ -1038,6 +1053,7 @@ async fn run(
+ ) -> Result<()> {
+     let mut tx_dropped: usize = 0;
+     let mut next_drop_report: usize = DROP_REPORT_STEP;
++    let idle_tick = max_idle_tick();
+ 
+     loop {
+         tick_pmtu_recovery(&mut s);
+@@ -1071,7 +1087,7 @@ async fn run(
+             if !has_pending_work {
+                 polled
+             } else {
+-                Some(polled.map_or(MAX_IDLE_TICK, |d| d.min(MAX_IDLE_TICK)))
++                Some(polled.map_or(idle_tick, |d| d.min(idle_tick)))
+             }
+         };
+ 
+@@ -1389,6 +1405,12 @@ fn service_tcp(s: &mut NetStack) -> (bool, bool) {
+             continue;
+         }
+ 
++        // Nearly every connection has nothing to do on a given turn, and a phone keeps many
++        // open: one look settles it.
++        if is_quiet(s, id, handle) {
++            continue;
++        }
++
+         let state = s.sockets.get_mut::<tcp::Socket>(handle).state();
+         let data_in_tx = s.data_in_tx.clone();
+ 
+@@ -1564,6 +1586,23 @@ fn service_tcp(s: &mut NetStack) -> (bool, bool) {
+     (backpressured, progress)
+ }
+ 
++/// An open connection with nothing waiting in either direction and nobody gone.
++fn is_quiet(s: &mut NetStack, id: usize, handle: SocketHandle) -> bool {
++    let Some(st) = s.tcp_conns.get(&id) else {
++        return false;
++    };
++    if !st.established
++        || st.half_closed
++        || st.orphaned_at.is_some()
++        || !st.pending.is_empty()
++        || st.to_app.is_closed()
++    {
++        return false;
++    }
++    let socket = s.sockets.get_mut::<tcp::Socket>(handle);
++    socket.state() == tcp::State::Established && !socket.can_recv()
++}
++
+ fn service_udp(s: &mut NetStack) -> (bool, bool) {
+     let mut backpressured = false;
+     let mut progress = false;
+@@ -2615,3 +2654,17 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod idle_tick_tests {
++    use super::idle_tick_ms_of;
++
++    #[test]
++    fn the_idle_tick_is_250_ms_unless_told_and_stays_in_range() {
++        assert_eq!(idle_tick_ms_of(None), 250);
++        assert_eq!(idle_tick_ms_of(Some("x")), 250);
++        assert_eq!(idle_tick_ms_of(Some("1000")), 1000);
++        assert_eq!(idle_tick_ms_of(Some("1")), 50);
++        assert_eq!(idle_tick_ms_of(Some("99999")), 2000);
++    }
++}
+diff --git a/aether/src/psiphon.rs b/aether/src/psiphon.rs
+index b7a3f5c..d24605d 100644
+--- a/aether/src/psiphon.rs
++++ b/aether/src/psiphon.rs
+@@ -659,6 +659,10 @@ fn build_config_in(
+         map.insert(key.into(), val);
+     };
+ 
++    let tactics = tactics()?;
++    if tactics != Tactics::Auto {
++        set_managed(&mut map, "DisableTactics", serde_json::Value::from(tactics == Tactics::Off));
++    }
+     set_managed(
+         &mut map,
+         "DataRootDirectory",
+@@ -749,7 +753,10 @@ fn build_config_in(
+ 
+     log::info!(
+         "[*] psiphon shape: {chosen:?}{}",
+-        proxy_note(through_proxy, &map)
++        match tactics {
++            Tactics::Auto => proxy_note(through_proxy, &map).to_string(),
++            set => tactics_note(through_proxy, set == Tactics::Off),
++        }
+     );
+ 
+     serde_json::to_string(&serde_json::Value::Object(map))
+@@ -772,6 +779,39 @@ fn proxy_note(
+     }
+ }
+ 
++/// What --psiphon-tactics asks of psiphon's tactics: auto (-1, or unset) leaves them to the shape,
++/// the proxy and the psiphon config; off (0) and on (1) win over all three.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Tactics {
++    Auto,
++    Off,
++    On,
++}
++
++fn tactics() -> Result<Tactics> {
++    match crate::settings::var("AETHER_PSIPHON_TACTICS")
++        .unwrap_or_default()
++        .trim()
++    {
++        "" | "-1" => Ok(Tactics::Auto),
++        "0" => Ok(Tactics::Off),
++        "1" => Ok(Tactics::On),
++        other => Err(crate::cli::CliError::BadPsiphonTactics(other.to_string()).into()),
++    }
++}
++
++fn tactics_note(through_proxy: bool, off: bool) -> String {
++    format!(
++        "{}; its tactics are {}, as --psiphon-tactics asks",
++        if through_proxy {
++            ", dialled through a proxy so only tcp protocols are offered"
++        } else {
++            ""
++        },
++        if off { "off" } else { "on" }
++    )
++}
++
+ #[derive(Deserialize)]
+ struct Notice {
+     #[serde(rename = "noticeType", default)]
+@@ -1468,6 +1508,7 @@ mod tests {
+             "AETHER_PSIPHON_DIR",
+             "AETHER_PSIPHON_INTERFACE",
+             "AETHER_PSIPHON_MODE",
++            "AETHER_PSIPHON_TACTICS",
+             "AETHER_PSIPHON_CDN_IPS",
+             "AETHER_PSIPHON_CDN_SNI",
+             "AETHER_PSIPHON_CDN_SETS",
+diff --git a/aether/src/quic.rs b/aether/src/quic.rs
+index 3014bc8..40a7ea6 100644
+--- a/aether/src/quic.rs
++++ b/aether/src/quic.rs
+@@ -256,6 +256,7 @@ pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
+     let buf_size = crate::sysprofile::udp_socket_buf_bytes();
+     let _ = sock.set_recv_buffer_size(buf_size);
+     let _ = sock.set_send_buffer_size(buf_size);
++    log_socket_buffers_once(&sock, buf_size);
+     if !bind_addr.ip().is_loopback() {
+         crate::egress::apply(socket2::SockRef::from(&sock)).map_err(AetherError::Io)?;
+     }
+@@ -1409,6 +1410,9 @@ fn build_zero_rtt_primer() -> Vec<u8> {
+ }
+ 
+ pub(crate) fn configured_keepalive_secs() -> u64 {
++    if crate::settings::var("AETHER_MASQUE_H3_KEEPALIVE_SECS").is_ok() {
++        return h3_keepalive_secs();
++    }
+     crate::settings::var("AETHER_QUIC_KEEPALIVE_SECS")
+         .ok()
+         .and_then(|v| v.trim().parse::<u64>().ok())
+@@ -2229,6 +2233,7 @@ pub async fn run(
+     let mut h3_conn: Option<h3::Connection> = None;
+     let mut req_stream: Option<u64> = None;
+     let mut capsules = CapsuleParser::new();
++    let began = std::time::Instant::now();
+     let mut established_ever = false;
+     let mut ech_retried = false;
+ 
+@@ -2762,6 +2767,22 @@ pub async fn run(
+         }
+ 
+         if conn.is_closed() {
++            if established_ever {
++                // A tunnel that was up and ended is worth a line whatever the log level says: the
++                // reason tells an idle timeout (a phone that slept) from the edge ending it.
++                log::warn!(
++                    "[-] [quic] the tunnel's connection ended after {:?}: {}",
++                    began.elapsed(),
++                    close_reason_text(
++                        conn.is_timed_out(),
++                        conn.peer_error()
++                            .map(|e| (e.error_code, e.reason.as_slice())),
++                        conn.local_error()
++                            .map(|e| (e.error_code, e.reason.as_slice())),
++                    )
++                );
++            }
++
+             log_or_debug(quiet, format!("connection closed: {:?}", conn.stats()));
+             if let Some(e) = conn.peer_error() {
+                 log_or_debug(
+@@ -5827,3 +5848,102 @@ mod quic_datapath_tests {
+         assert_eq!(pushed_bulk, 256);
+     }
+ }
++
++/// The kernel may grant less than was asked for (it clamps to rmem_max/wmem_max
++/// and doubles the value it keeps). Say once what the socket really got, so a
++/// slow tunnel can be told apart from a starved socket.
++fn log_socket_buffers_once(sock: &socket2::Socket, asked: usize) {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let got_recv = sock.recv_buffer_size().ok();
++        let got_send = sock.send_buffer_size().ok();
++        log::info!(
++            "udp socket buffers: asked {asked} B, got recv {} B, send {} B",
++            got_recv.map_or_else(|| "?".to_string(), |v| v.to_string()),
++            got_send.map_or_else(|| "?".to_string(), |v| v.to_string()),
++        );
++    });
++}
++
++/// Seconds between the keepalive pings of an HTTP/3 tunnel. 20 s unless
++/// `AETHER_MASQUE_H3_KEEPALIVE_SECS` says otherwise (5..=120): a longer period
++/// wakes the radio less often on a phone with the screen off.
++pub(crate) fn h3_keepalive_secs() -> u64 {
++    keepalive_secs_of(crate::settings::var("AETHER_MASQUE_H3_KEEPALIVE_SECS").ok().as_deref())
++}
++
++fn keepalive_secs_of(value: Option<&str>) -> u64 {
++    value
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .map_or(20, |v| v.clamp(5, 120))
++}
++/// Why a QUIC connection that was up has ended, in words: nothing heard from the other side for
++/// the idle time (a phone that slept), the other side closing it (with its code and reason), or
++/// this side closing it.
++pub(crate) fn close_reason_text(
++    timed_out: bool,
++    peer: Option<(u64, &[u8])>,
++    local: Option<(u64, &[u8])>,
++) -> String {
++    let say = |who: &str, (code, reason): (u64, &[u8])| {
++        let reason = String::from_utf8_lossy(reason);
++        let reason = reason.trim();
++        if reason.is_empty() {
++            format!("{who} (code 0x{code:x})")
++        } else {
++            format!("{who} (code 0x{code:x}, \"{reason}\")")
++        }
++    };
++    if timed_out {
++        "idle timeout: nothing came from the edge for too long".to_string()
++    } else if let Some(peer) = peer {
++        say("the edge closed it", peer)
++    } else if let Some(local) = local {
++        say("closed from this side", local)
++    } else {
++        "no reason given".to_string()
++    }
++}
++
++
++#[cfg(test)]
++mod close_reason_tests {
++    use super::close_reason_text;
++
++    #[test]
++    fn an_idle_timeout_is_named_first() {
++        let text = close_reason_text(true, Some((0, b"x")), None);
++        assert!(text.starts_with("idle timeout"), "{text}");
++    }
++
++    #[test]
++    fn the_edge_closing_it_carries_its_code_and_reason() {
++        let text = close_reason_text(false, Some((0x100, b"too long idle")), None);
++        assert_eq!(text, "the edge closed it (code 0x100, \"too long idle\")");
++        let bare = close_reason_text(false, Some((0xa, b"")), None);
++        assert_eq!(bare, "the edge closed it (code 0xa)");
++    }
++
++    #[test]
++    fn closing_from_this_side_and_no_reason() {
++        assert_eq!(
++            close_reason_text(false, None, Some((0, b"bye"))),
++            "closed from this side (code 0x0, \"bye\")"
++        );
++        assert_eq!(close_reason_text(false, None, None), "no reason given");
++    }
++}
++#[cfg(test)]
++mod keepalive_tests {
++    use super::keepalive_secs_of;
++
++    #[test]
++    fn the_keepalive_is_twenty_seconds_unless_told_and_stays_in_range() {
++        assert_eq!(keepalive_secs_of(None), 20);
++        assert_eq!(keepalive_secs_of(Some("nonsense")), 20);
++        assert_eq!(keepalive_secs_of(Some("30")), 30);
++        assert_eq!(keepalive_secs_of(Some(" 45 ")), 45);
++        assert_eq!(keepalive_secs_of(Some("1")), 5);
++        assert_eq!(keepalive_secs_of(Some("9999")), 120);
++    }
++}

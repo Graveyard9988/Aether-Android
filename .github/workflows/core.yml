@@ -1,0 +1,37 @@
+name: Core regression tests
+on:
+  push:
+    branches: [feature/tgir0, main]
+    paths: ['patches/**', 'native/**', '.github/workflows/core.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TGIR0/Aether
+          ref: 52e295cb8e7999808fd971a109df711d9fa210b8
+          path: upstream
+          persist-credentials: false
+      - name: Check VPN descriptor passing
+        run: |
+          gcc -Wall -Wextra -Werror native/tun-launcher.c -o /tmp/launcher
+          python3 native/test-launcher.py /tmp/launcher
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream/aether
+          cache-on-failure: true
+      - name: Test merged core
+        working-directory: upstream
+        run: |
+          git apply --check ../patches/integration.patch
+          git apply ../patches/integration.patch
+          cd aether
+          cargo test --locked --lib -- handoff:: nat64:: snicheck:: routing:: psiphon:: idle_tick_tests close_reason_tests keepalive_tests --test-threads=1
