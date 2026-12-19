@@ -131,6 +131,7 @@ object CoreOptions {
         return when {
             listOf("handoff","oob-h2","oob-region","oob-proxy").count { it in v } > 1 ->
                 "Reset the other handshake or bootstrap first"
+            "native" in v && (v["h2-pool"]?.toIntOrNull() ?: 1) > 1 -> "Native TUN needs a single H2 tunnel"
             "handoff" in v && v["ip"] == "v6" -> "NAT64 handoff needs IPv4 gateways"
             1819 in ports || ports.distinct().size != ports.size -> "Choose different ports and avoid 1819"
             "api-listen" in v && "api-token-file" !in v -> "Set a bearer token first"

@@ -72,7 +72,7 @@ index d4411d7..9141159 100644
              "--ech" => set("AETHER_ECH", next_value!()),
              "--ech-dns" => set("AETHER_ECH_DNS", next_value!()),
 diff --git a/aether/src/handoff.rs b/aether/src/handoff.rs
-index fb14b80..d4d2fe8 100644
+index fb14b80..bf2454a 100644
 --- a/aether/src/handoff.rs
 +++ b/aether/src/handoff.rs
 @@ -1,5 +1,5 @@
@@ -140,7 +140,22 @@ index fb14b80..d4d2fe8 100644
          Some(Via::Proxy(_) | Via::Nat64(_)) => Duration::ZERO,
          None => return default,
      };
-@@ -208,18 +230,6 @@ pub(crate) fn check_setting() -> Result<()> {
+@@ -194,6 +216,14 @@ pub(crate) fn check_setting() -> Result<()> {
+     if masque_h2::enabled() {
+         return Err(HandoffError::NeedsHttp3.into());
+     }
++    if matches!(&via, Via::Nat64(_)) {
++        // Only NAT64 embeds a v4 endpoint. Proxy and regional handoff are dual-stack.
++        let family = crate::settings::var("AETHER_IP").unwrap_or_default();
++        if crate::prober::IpScan::parse(&family) == crate::prober::IpScan::V6 {
++            return Err(AetherError::Masque("NAT64 handoff needs IPv4 targets".into()));
++        }
++        crate::settings::set("AETHER_IP", "v4");
++    }
+     match &via {
+         Via::Proxy(_) if crate::upstream::configured().is_some() => {
+             return Err(HandoffError::ProxyWithUpstream.into());
+@@ -208,18 +238,6 @@ pub(crate) fn check_setting() -> Result<()> {
          }
          _ => {}
      }
@@ -159,15 +174,15 @@ index fb14b80..d4d2fe8 100644
      if crate::settings::var("AETHER_MASQUE_HTTP2").is_err() {
          crate::settings::set("AETHER_MASQUE_HTTP2", "0");
      }
-@@ -271,6 +281,19 @@ fn helper_slot() -> &'static tokio::sync::Mutex<Option<Helper>> {
+@@ -271,6 +289,19 @@ fn helper_slot() -> &'static tokio::sync::Mutex<Option<Helper>> {
      SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
  }
  
 +// Only release a locally owned helper after the outer tunnel passed exit policy.
 +// Keep the default warm cache for callers that prefer faster reconnects.
 +pub(crate) async fn release_after_settle() {
-+    if matches!(via(), Some(Via::Region(_)))
-+        && std::env::var("AETHER_RELEASE_HELPER").as_deref() == Ok("1")
++    if (matches!(via(), Some(Via::Region(_))) || NAT64_GIVEN_UP.load(Ordering::Relaxed))
++        && crate::settings::var("AETHER_RELEASE_HELPER").as_deref() == Ok("1")
 +    {
 +        let retired = helper_slot().lock().await.take();
 +        if retired.is_some() {
@@ -179,7 +194,7 @@ index fb14b80..d4d2fe8 100644
  pub(crate) struct Session(());
  
  pub(crate) fn session() -> Session {
-@@ -290,6 +313,7 @@ static BEFORE_THE_MOVE: AtomicU32 = AtomicU32::new(0);
+@@ -290,6 +321,7 @@ static BEFORE_THE_MOVE: AtomicU32 = AtomicU32::new(0);
  static LAST_BOOTSTRAP: Mutex<Option<SocketAddr>> = Mutex::new(None);
  
  pub(crate) fn forget() {
@@ -187,7 +202,7 @@ index fb14b80..d4d2fe8 100644
      FAILURES.store(0, Ordering::Relaxed);
      BEFORE_THE_MOVE.store(0, Ordering::Relaxed);
      *LAST_BOOTSTRAP.lock() = None;
-@@ -409,6 +433,108 @@ fn parse_ipv4_udp(pkt: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, &[u8])> {
+@@ -409,6 +441,108 @@ fn parse_ipv4_udp(pkt: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, &[u8])> {
      ))
  }
  
@@ -296,7 +311,7 @@ index fb14b80..d4d2fe8 100644
  fn build_padded_dns_probe(local_v4: Ipv4Addr, target_ip_len: usize) -> Vec<u8> {
      let mut dns = Vec::with_capacity(target_ip_len);
      let tx_id: u16 = rand::rng().random();
-@@ -507,15 +633,12 @@ impl BootstrapLink {
+@@ -507,15 +641,12 @@ impl BootstrapLink {
  
      async fn send_quic(
          &self,
@@ -314,7 +329,7 @@ index fb14b80..d4d2fe8 100644
                  h2.outbound_tx.send(ip_pkt).await.is_ok()
              }
              Self::RawUdp(udp) => udp
-@@ -528,17 +651,13 @@ impl BootstrapLink {
+@@ -528,17 +659,13 @@ impl BootstrapLink {
  
      async fn recv_quic(
          &mut self,
@@ -335,7 +350,7 @@ index fb14b80..d4d2fe8 100644
                  }
              },
              Self::RawUdp(udp) => loop {
-@@ -871,7 +990,7 @@ async fn open_bootstrap_nat64_udp(
+@@ -871,7 +998,7 @@ async fn open_bootstrap_nat64_udp(
      *LAST_BOOTSTRAP.lock() = Some(target);
      quic::log_or_debug(
          cfg.quiet,
@@ -344,7 +359,7 @@ index fb14b80..d4d2fe8 100644
      );
      Ok(BootstrapUdp {
          _carrier: Some(carrier),
-@@ -894,6 +1013,9 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
+@@ -894,6 +1021,9 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
  
      let mut last_err = AetherError::Masque("handoff: no bootstrap tunnel came up".into());
      for (idx, h2_peer) in candidates.into_iter().enumerate() {
@@ -354,7 +369,7 @@ index fb14b80..d4d2fe8 100644
          let (chans, internals) = quic::channels();
          let (ready_tx, ready_rx) = oneshot::channel();
          let h2_cfg = H2TunnelConfig {
-@@ -1117,14 +1239,12 @@ pub(crate) async fn run(
+@@ -1117,14 +1247,12 @@ pub(crate) async fn run(
      let Some(via) = via() else {
          return quic::run(cfg, internals, addr_tx, ready_tx).await;
      };
@@ -370,7 +385,7 @@ index fb14b80..d4d2fe8 100644
      wait_before_retry(&via).await;
      let mut migrated = false;
      let bootstrap_res = match &via {
-@@ -1182,18 +1302,17 @@ async fn run_with_bootstrap(
+@@ -1182,18 +1310,20 @@ async fn run_with_bootstrap(
      migrated: &mut bool,
  ) -> Result<()> {
      let peer = cfg.peer;
@@ -391,14 +406,17 @@ index fb14b80..d4d2fe8 100644
 +            BootstrapPath::V4(SocketAddrV4::new(cfg.local_ipv4, inner_port), gateway)
 +        }
 +        SocketAddr::V6(gateway) => {
-+            BootstrapPath::V6(SocketAddrV6::new(cfg.local_ipv6.split('/').next().and_then(|v| v.parse().ok()).ok_or_else(|| AetherError::Masque("missing IPv6 tunnel address".into()))?, inner_port, 0, 0), gateway)
++            let local = cfg.local_ipv6.split('/').next()
++                .and_then(|v| v.parse().ok())
++                .ok_or_else(|| AetherError::Masque("missing IPv6 tunnel address".into()))?;
++            BootstrapPath::V6(SocketAddrV6::new(local, inner_port, 0, 0), gateway)
 +        }
 +    };
 +    let logical_local = path.local();
  
      let mut config = tls::build_config(&TlsParams {
          cert_pem: &cfg.cert_pem,
-@@ -1238,7 +1357,7 @@ async fn run_with_bootstrap(
+@@ -1238,7 +1368,7 @@ async fn run_with_bootstrap(
      while Instant::now() < hs_deadline && !connect_200 {
          while let Ok((w, _)) = conn.send(&mut tx_out_buf[..bootstrap_tx_cap]) {
              if !bootstrap
@@ -407,7 +425,7 @@ index fb14b80..d4d2fe8 100644
                  .await
              {
                  bootstrap.close_gracefully().await;
-@@ -1252,7 +1371,7 @@ async fn run_with_bootstrap(
+@@ -1252,7 +1382,7 @@ async fn run_with_bootstrap(
              .timeout()
              .unwrap_or(Duration::from_millis(30))
              .min(Duration::from_millis(50));
@@ -416,7 +434,7 @@ index fb14b80..d4d2fe8 100644
          {
              Ok(Some(mut payload)) => {
                  let _ = conn.recv(
-@@ -1357,7 +1476,7 @@ async fn run_with_bootstrap(
+@@ -1357,7 +1487,7 @@ async fn run_with_bootstrap(
          while Instant::now() < settle_deadline && !settled {
              while let Ok((w, _)) = conn.send(&mut tx_out_buf[..bootstrap_tx_cap]) {
                  if !bootstrap
@@ -425,7 +443,7 @@ index fb14b80..d4d2fe8 100644
                      .await
                  {
                      break;
-@@ -1367,7 +1486,7 @@ async fn run_with_bootstrap(
+@@ -1367,7 +1497,7 @@ async fn run_with_bootstrap(
                  .timeout()
                  .unwrap_or(Duration::from_millis(30))
                  .min(Duration::from_millis(50));
@@ -434,7 +452,7 @@ index fb14b80..d4d2fe8 100644
                  .await
              {
                  Ok(Some(mut payload)) => {
-@@ -1481,7 +1600,7 @@ async fn run_with_bootstrap(
+@@ -1481,7 +1611,7 @@ async fn run_with_bootstrap(
                          }
                      }
                  }
@@ -443,7 +461,7 @@ index fb14b80..d4d2fe8 100644
                      match bs_pkt {
                          Some(mut payload) => {
                              let _ = conn.recv(&mut payload, quiche::RecvInfo { from: peer, to: logical_local });
-@@ -1722,7 +1841,7 @@ mod nat64_route_tests {
+@@ -1722,7 +1852,7 @@ mod nat64_route_tests {
  
      #[test]
      fn nat64_via_parsing_supports_countries_and_custom_prefixes() {
@@ -452,6 +470,41 @@ index fb14b80..d4d2fe8 100644
          assert_eq!(nat64("NAT64:auto"), nat64("nat64"));
          assert_eq!(nat64("nat64:de").len(), 2);
          assert_eq!(nat64("nat64:NL,GB").len(), 2);
+@@ -1766,6 +1896,26 @@ mod nat64_route_tests {
+         assert_eq!(promoted.len(), first.len());
+     }
+ 
++    #[test]
++    fn v6_bootstrap_accepts_gateway_replies_only() {
++        let local: SocketAddrV6 = "[2001:db8::1]:45000".parse().unwrap();
++        let edge: SocketAddrV6 = "[2001:db8::2]:443".parse().unwrap();
++        let path = BootstrapPath::V6(local, edge);
++        let reply = BootstrapPath::V6(edge, local).wrap(b"reply");
++        assert_eq!(path.reply(&reply), Some(&b"reply"[..]));
++        assert!(path.reply(&reply[..30]).is_none());
++        assert!(path.reply(&path.wrap(b"outbound")).is_none());
++    }
++
++    #[test]
++    fn only_de_can_switch_to_a_local_helper() {
++        let make = |name| Via::Nat64(nat64(name));
++        assert!(matches!(stand_in(make("nat64:DE"), 3, false), Via::Nat64(_)));
++        assert!(matches!(stand_in(make("nat64:DE,NL"), 3, true), Via::Nat64(_)));
++        assert_eq!(stand_in(make("nat64:DE"), 2, true), Via::Region("DE".into()));
++        NAT64_GIVEN_UP.store(false, Ordering::Relaxed);
++    }
++
+     #[tokio::test]
+     async fn handoff_requires_http3_and_rejects_h2() {
+         let _options = crate::tls::hold_options().await;
+@@ -1780,6 +1930,7 @@ mod nat64_route_tests {
+         assert!(check_protocol("masque", true).is_ok());
+         assert!(check_protocol("wireguard", false).is_err());
+ 
++        crate::settings::remove("AETHER_IP");
+         crate::settings::remove("AETHER_HANDSHAKE_VIA");
+         crate::settings::remove("AETHER_MASQUE_HTTP2");
+     }
 diff --git a/aether/src/lib.rs b/aether/src/lib.rs
 index 7f9a1b6..01d935c 100644
 --- a/aether/src/lib.rs
@@ -467,6 +520,20 @@ index 7f9a1b6..01d935c 100644
      let listen: SocketAddr = match crate::settings::var("AETHER_SOCKS") {
          Ok(value) if !value.trim().is_empty() => value
              .trim()
+diff --git a/aether/src/modes/gool.rs b/aether/src/modes/gool.rs
+index 30fbdac..5493d70 100644
+--- a/aether/src/modes/gool.rs
++++ b/aether/src/modes/gool.rs
+@@ -523,6 +523,9 @@ pub(crate) async fn run_gool_tunnel(
+         tun_guard.activate_routes(dial.ip())?;
+     }
+ 
++    if !outer.exit.is_finished() {
++        crate::handoff::release_after_settle().await;
++    }
+     log::info!("[+] gool ready: masque {peer} carries wireguard {route}");
+ 
+     #[derive(PartialEq)]
 diff --git a/aether/src/modes/masque.rs b/aether/src/modes/masque.rs
 index 0c21aea..f2cdb35 100644
 --- a/aether/src/modes/masque.rs
@@ -491,6 +558,20 @@ index 0c21aea..f2cdb35 100644
  
      if let Some(ref tun_guard) = hop.tun_guard {
          tun_guard.activate_routes(dial.ip())?;
+diff --git a/aether/src/modes/mim.rs b/aether/src/modes/mim.rs
+index 76745cc..4f0a150 100644
+--- a/aether/src/modes/mim.rs
++++ b/aether/src/modes/mim.rs
+@@ -300,6 +300,9 @@ async fn run_masque_in_masque(
+         tun_guard.activate_routes(peer.ip())?;
+     }
+ 
++    if !outer.exit.is_finished() {
++        crate::handoff::release_after_settle().await;
++    }
+     log::info!("[+] masque-in-masque ready: {peer} (outer) and {inner_route} (inner)");
+ 
+     #[derive(PartialEq)]
 diff --git a/aether/src/modes/mod.rs b/aether/src/modes/mod.rs
 index 2c6d7da..4bd0cd7 100644
 --- a/aether/src/modes/mod.rs
@@ -914,7 +995,7 @@ index 9cc6bdb..097c93c 100644
 +    }
 +}
 diff --git a/aether/src/psiphon.rs b/aether/src/psiphon.rs
-index b7a3f5c..d24605d 100644
+index b7a3f5c..39959f4 100644
 --- a/aether/src/psiphon.rs
 +++ b/aether/src/psiphon.rs
 @@ -659,6 +659,10 @@ fn build_config_in(
@@ -988,6 +1069,29 @@ index b7a3f5c..d24605d 100644
              "AETHER_PSIPHON_CDN_IPS",
              "AETHER_PSIPHON_CDN_SNI",
              "AETHER_PSIPHON_CDN_SETS",
+@@ -1621,6 +1662,22 @@ mod tests {
+         clear();
+     }
+ 
++    #[test]
++    fn tactics_override_the_shape() {
++        let _held = hold();
++        clear();
++        let make = || build_config(&std::env::temp_dir(), "127.0.0.1:1821".parse().unwrap(),
++            None, Some("socks5://127.0.0.1:1080".into()), Placement::BehindHeld);
++        for (setting, disabled) in [("0", true), ("1", false)] {
++            crate::settings::set("AETHER_PSIPHON_TACTICS", setting);
++            let config: serde_json::Value = serde_json::from_str(&make().unwrap()).unwrap();
++            assert_eq!(config["DisableTactics"], disabled);
++        }
++        crate::settings::set("AETHER_PSIPHON_TACTICS", "invalid");
++        assert!(make().is_err());
++        clear();
++    }
++
+     #[test]
+     fn a_psiphon_behind_a_proxy_leaves_its_tactics_off() {
+         let _held = hold();
 diff --git a/aether/src/quic.rs b/aether/src/quic.rs
 index 3014bc8..40a7ea6 100644
 --- a/aether/src/quic.rs

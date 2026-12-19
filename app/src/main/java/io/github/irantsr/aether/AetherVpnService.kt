@@ -140,7 +140,7 @@ class AetherVpnService : VpnService() {
             }
 
             CoreState.status = "Connecting (scanning for a gateway)…"
-            waitForSocks(process)
+            waitForSocks(process, "proxy-auth-file" in options)
 
             if (stopping) return
             CoreState.status = "Starting VPN tunnel…"
@@ -240,15 +240,25 @@ class AetherVpnService : VpnService() {
         }
     }
 
-    private fun waitForSocks(process: Process) {
-        val deadline = System.currentTimeMillis() + 240_000
-        while (System.currentTimeMillis() < deadline) {
+    private fun waitForSocks(process: Process, authenticated: Boolean) {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 240_000
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
             if (stopping) return
             if (!process.isAlive) {
                 throw IllegalStateException("Aether core exited early (code ${process.exitValue()}). See log above.")
             }
             try {
-                Socket().use { it.connect(InetSocketAddress("127.0.0.1", SOCKS_PORT), 500) }
+                // The TCP socket is bound before scanning. Only a served SOCKS greeting
+                // means that the core has finished establishing its upstream tunnel.
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress("127.0.0.1", SOCKS_PORT), 500)
+                    socket.soTimeout = 4000
+                    val method = if (authenticated) 2 else 0
+                    socket.getOutputStream().write(byteArrayOf(5, 1, method.toByte()))
+                    val input = socket.getInputStream()
+                    check(input.read() == 5 && input.read() == method)
+                }
+                check(process.isAlive)
                 CoreState.log("Aether SOCKS5 proxy is listening on 127.0.0.1:$SOCKS_PORT")
                 return
             } catch (_: Exception) {

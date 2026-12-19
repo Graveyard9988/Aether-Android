@@ -612,14 +612,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showOptions(title: String, fields: List<CoreOptions.Field>) {
+        if (fields.isEmpty()) {
+            android.widget.Toast.makeText(this, "These settings do not apply to the selected mode", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
         val prefs = Settings.prefs(this)
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(12))
         }
         val hint = when (title) {
+            "VPN and power" -> "The native path is experimental. Default uses the existing hev bridge."
+            "Gateway and scan" -> "NAT64 overrides Foreign exit. DE-only NAT64 can fall back to Psiphon after two failures."
             "Local services" -> "Other apps can reach loopback. DNS serves explicit clients only. Use strong, unique credentials."
-            "Gateway and scan", "HTTP/3 and QUIC" -> "NAT64 handshake or bootstrap overrides Foreign exit. Select only one."
+            "HTTP/3 and QUIC" -> "NAT64 handshake or bootstrap overrides Foreign exit. Select only one."
             "Profiles and rule files" -> "Paste only your own trusted settings. Direct rules bypass the VPN."
             else -> "Blank = core default. Save and reconnect to apply."
         }
