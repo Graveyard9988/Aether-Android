@@ -37,7 +37,7 @@ object CoreOptions {
 
     val groups = linkedMapOf(
         "VPN and power" to listOf(
-            Field("native", "Experimental native TUN • default uses hev", choices="on"),
+            Field("native", "TUN engine", choices="zeptun on"),
             Field("tun-mtu", "VPN MTU • 1280–1500", range=1280..1500),
             Field("tun-bypass-private", "Native TUN • drop private destinations", choices="on"),
             Field("offline-guard", "Pause retries when offline", choices="on off"),
@@ -124,6 +124,13 @@ object CoreOptions {
         .filter { mode in it.modes }.associate { it.key to p.getString("core."+it.key, "").orEmpty() }
         .filterValues { it.isNotBlank() }
 
+    // Keep the original preference key and "on" value for existing native users.
+    fun engine(v: Map<String, String>) = when (v["native"]) {
+        "on" -> "Native"
+        "zeptun" -> "Zeptun"
+        else -> "hev"
+    }
+
     fun bootstrap(v: Map<String,String>) = listOf("oob-h2","oob-region","oob-proxy").any { it in v }
 
     fun validate(v: Map<String,String>): String? {
@@ -131,7 +138,7 @@ object CoreOptions {
         return when {
             listOf("handoff","oob-h2","oob-region","oob-proxy").count { it in v } > 1 ->
                 "Reset the other handshake or bootstrap first"
-            "native" in v && (v["h2-pool"]?.toIntOrNull() ?: 1) > 1 -> "Native TUN needs a single H2 tunnel"
+            v["native"] == "on" && (v["h2-pool"]?.toIntOrNull() ?: 1) > 1 -> "Native TUN needs a single H2 tunnel"
             "handoff" in v && v["ip"] == "v6" -> "NAT64 handoff needs IPv4 gateways"
             1819 in ports || ports.distinct().size != ports.size -> "Choose different ports and avoid 1819"
             "api-listen" in v && "api-token-file" !in v -> "Set a bearer token first"
@@ -149,7 +156,7 @@ object CoreOptions {
         for ((key, value) in v) {
             when (key) {
                 "native", "idle-tick", "release-helper", "h3-keepalive", "handoff", "inner", "rule-action" -> continue
-                "tun-mtu", "tun-bypass-private" -> if ("native" !in v) continue
+                "tun-mtu", "tun-bypass-private" -> if (v["native"] != "on") continue
                 "api-listen", "dns-listen" -> {
                     args += listOf("--$key", "127.0.0.1:$value")
                     continue

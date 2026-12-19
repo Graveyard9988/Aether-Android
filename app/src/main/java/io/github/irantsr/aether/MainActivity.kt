@@ -523,7 +523,7 @@ class MainActivity : AppCompatActivity() {
             addView(logScroll)
         }))
 
-        root.addView(text("Aether core TGIR0 52e295c + patches  •  AGPL-3.0  •  app 7", 11.5f, textMuted).apply {
+        root.addView(text("Aether core TGIR0 52e295c + patches  •  AGPL-3.0  •  app 8", 11.5f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(22), 0, 0)
         })
@@ -598,6 +598,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateSummary() {
         val parts = mutableListOf(Settings.MODE_DESC[modeIdx])
         val values = CoreOptions.values(Settings.prefs(this), modeIdx)
+        parts += CoreOptions.engine(values)
         if ("handoff" in values) parts += "Handshake " + values["handoff"]
         else if (CoreOptions.bootstrap(values)) parts += "Out-of-band bootstrap"
         else if (useHandshake && modeIdx in setOf(0, 1, 4, 6)) {
@@ -622,7 +623,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(12), dp(20), dp(12))
         }
         val hint = when (title) {
-            "VPN and power" -> "The native path is experimental. Default uses the existing hev bridge."
+            "VPN and power" -> "Reconnect after saving. Native TUN is experimental."
             "Gateway and scan" -> "NAT64 overrides Foreign exit. DE-only NAT64 can fall back to Psiphon after two failures."
             "Local services" -> "Other apps can reach loopback. DNS serves explicit clients only. Use strong, unique credentials."
             "HTTP/3 and QUIC" -> "NAT64 handshake or bootstrap overrides Foreign exit. Select only one."
@@ -630,6 +631,12 @@ class MainActivity : AppCompatActivity() {
             else -> "Blank = core default. Save and reconnect to apply."
         }
         form.addView(text(hint, 13f))
+        if (title == "VPN and power") {
+            val battery = MaterialButton(this)
+            batteryAction = battery
+            form.addView(battery)
+            updateBatteryAction()
+        }
         val inputs = mutableMapOf<CoreOptions.Field, () -> String>()
         for (field in fields) {
             val current = prefs.getString("core."+field.key, "").orEmpty()
@@ -646,7 +653,9 @@ class MainActivity : AppCompatActivity() {
             } else {
                 val choices = listOf("") + field.choices.split(" ")
                 var selected = choices.indexOf(current).coerceAtLeast(0)
-                form.addView(chipGroup(listOf("Default") + choices.drop(1), selected) { selected = it })
+                val labels = if (field.key == "native") listOf("hev", "Zeptun", "Native")
+                    else listOf("Default") + choices.drop(1)
+                form.addView(chipGroup(labels, selected) { selected = it })
                 inputs[field] = { choices[selected] }
             }
         }
@@ -673,6 +682,7 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit().apply { fields.forEach { remove("core."+it.key) } }.apply()
                 updateSummary()
             }.show()
+        if (title == "VPN and power") dialog.setOnDismissListener { batteryAction = null }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val next = CoreOptions.values(prefs, modeIdx).toMutableMap()
             val edit = prefs.edit()
@@ -993,8 +1003,36 @@ class MainActivity : AppCompatActivity() {
         else if (requestCode == 42) statusText.text = "VPN permission denied"
     }
 
+    private var batteryAction: MaterialButton? = null
+
+    private fun updateBatteryAction() {
+        val button = batteryAction ?: return
+        val exempt = getSystemService(android.os.PowerManager::class.java)
+            .isIgnoringBatteryOptimizations(packageName)
+        button.text = if (exempt) "Battery optimization off • manage" else "Turn off battery optimization"
+        button.setOnClickListener {
+            val app = android.net.Uri.parse("package:$packageName")
+            val intents = mutableListOf<Intent>()
+            if (!exempt) intents += Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, app)
+            intents += Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            intents += Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app)
+            for (intent in intents) {
+                try {
+                    startActivity(intent)
+                    return@setOnClickListener
+                } catch (_: android.content.ActivityNotFoundException) {
+                    continue
+                } catch (_: SecurityException) {
+                    continue
+                }
+            }
+            Toast.makeText(this, "Open Settings → Apps → Aether → Battery", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        updateBatteryAction()
         handler.post(ticker)
     }
 

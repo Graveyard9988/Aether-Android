@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.irantsr.aether"
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "tgir0-52e295c-app7"
+        versionCode = 8
+        versionName = "tgir0-52e295c-app8"
         ndk { abiFilters += "arm64-v8a" }
     }
 

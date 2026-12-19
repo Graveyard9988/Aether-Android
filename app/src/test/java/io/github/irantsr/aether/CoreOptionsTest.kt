@@ -54,3 +54,20 @@ class HandoffTest {
         } finally { dir.deleteRecursively() }
     }
 }
+
+class EngineTest {
+    @Test fun bridgesAreExclusiveAndCompatible() {
+        assertEquals("hev", CoreOptions.engine(emptyMap()))
+        assertEquals("Native", CoreOptions.engine(mapOf("native" to "on")))
+        val v = mapOf("native" to "zeptun", "tun-mtu" to "1400", "tun-bypass-private" to "on", "h2-pool" to "2")
+        assertEquals("Zeptun", CoreOptions.engine(v))
+        assertNull(CoreOptions.validate(v))
+        assertNotNull(CoreOptions.validate(v + ("native" to "on")))
+        val args = mutableListOf<String>()
+        val dir = java.nio.file.Files.createTempDirectory("bridge").toFile()
+        try {
+            CoreOptions.append(args, v, dir)
+            assertEquals(listOf("--h2-pool", "2"), args)
+        } finally { dir.deleteRecursively() }
+    }
+}

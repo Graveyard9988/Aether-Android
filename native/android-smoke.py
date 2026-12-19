@@ -30,12 +30,14 @@ def tap(label, scroll=False):
     adb("shell", "input", "tap", str((a+c)//2), str((b+d)//2))
     time.sleep(0.6)
 
-def launch():
+def launch(group="Gateway and scan"):
     adb("shell", "am", "start", "-W", "-n", package + "/.MainActivity")
     find("Aether")
-    tap("Gateway and scan", True)
+    tap(group, True)
 
 print(adb("shell", "getprop", "ro.product.cpu.abilist"))
+assert adb("shell", "getprop", "ro.build.version.sdk") == "37"
+print("Android release", adb("shell", "getprop", "ro.build.version.release"))
 print(adb("install", "-g", str(next(pathlib.Path("apk").glob("*.apk")))))
 adb("shell", "wm", "size", "1080x1920")
 launch()
@@ -47,3 +49,19 @@ assert find("v6").get("checked") == "true"
 tap("Reset group")
 assert adb("shell", "pidof", package)
 print("APK launched, gateway options opened, IPv6 persisted after restart and reset completed")
+
+adb("shell", "am", "force-stop", package)
+launch("VPN and power")
+assert find("hev").get("checked") == "true"
+find("Native")
+tap("Zeptun")
+tap("Save")
+adb("shell", "am", "force-stop", package)
+launch("VPN and power")
+assert find("Zeptun").get("checked") == "true"
+print("Zeptun persisted after restart")
+tap("Turn off battery optimization")
+tree = screen()
+assert any(n.get("package") == "com.android.settings" for n in tree.iter("node"))
+print("System battery settings opened")
+adb("shell", "input", "keyevent", "BACK")

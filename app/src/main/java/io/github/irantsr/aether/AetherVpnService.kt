@@ -18,9 +18,11 @@ import kotlin.concurrent.thread
 class AetherVpnService : VpnService() {
 
     @Volatile private var stopping = false
-    private var coreProcess: Process? = null
+    @Volatile private var zeptunProcess: Process? = null
+    private var hevActive = false
+    @Volatile private var coreProcess: Process? = null
     private var tunFd: ParcelFileDescriptor? = null
-    private var worker: Thread? = null
+    @Volatile private var worker: Thread? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -33,7 +35,9 @@ class AetherVpnService : VpnService() {
         CoreState.running = true
         CoreState.clearLog()
         startForegroundNotification()
-        worker = thread(name = "aether-vpn") { runTunnel() }
+        val next = thread(start = false, name = "aether-vpn") { runTunnel() }
+        worker = next
+        next.start()
         return START_STICKY
     }
 
@@ -115,7 +119,8 @@ class AetherVpnService : VpnService() {
             val psiphonDir = File(filesDir, "psiphon").apply { mkdirs() }
             pb.environment()["AETHER_PSIPHON_DIR"] = psiphonDir.absolutePath
             val mtu = options["tun-mtu"]?.toInt() ?: 1400
-            val native = "native" in options
+            val engine = CoreOptions.engine(options)
+            val native = engine == "Native"
             val socketName = "aether-" + java.util.UUID.randomUUID()
             options["idle-tick"]?.let { pb.environment()["AETHER_NETSTACK_IDLE_TICK_MS"] = it }
             options["h3-keepalive"]?.let { pb.environment()["AETHER_MASQUE_H3_KEEPALIVE_SECS"] = it }
@@ -125,9 +130,10 @@ class AetherVpnService : VpnService() {
                 if ("tun-mtu" !in options) args += listOf("--tun-mtu", mtu.toString())
                 pb.command(listOf(File(nativeDir, "libtunlauncher.so").absolutePath, socketName) + args)
             }
-            if (stopping) return
-            val process = pb.start()
-            coreProcess = process
+            val process = synchronized(this) {
+                if (stopping || worker !== Thread.currentThread()) return
+                pb.start().also { coreProcess = it }
+            }
             if (stopping) { process.destroyForcibly(); return }
             if (native) {
                 establishVpn(mtu, true).use { tun -> sendTunnel(socketName, process, tun) }
@@ -144,24 +150,27 @@ class AetherVpnService : VpnService() {
 
             if (stopping) return
             CoreState.status = "Starting VPN tunnel…"
-            if (!native) {
+            if (engine == "Zeptun") {
+                establishVpn(mtu, false).use { tun -> startZeptun(tun, options, mtu, process) }
+            } else if (!native) {
                 val tun = establishVpn(mtu, false)
                 tunFd = tun
                 if (stopping) { tun.close(); return }
                 startBridge(tun, options, mtu)
             }
-            CoreState.status = "Connected — VPN active"
-            CoreState.log(if (native) "Native TUN active" else "VPN via Aether SOCKS5 127.0.0.1:$SOCKS_PORT")
+            if (stopping || coreProcess !== process) return
+            CoreState.status = "Connected — $engine"
+            CoreState.log(if (native) "Native TUN active" else "VPN via $engine → Aether SOCKS5 127.0.0.1:$SOCKS_PORT")
 
             // Stay alive until the core exits or the user stops us.
             val exit = process.waitFor()
-            if (!stopping) {
+            if (!stopping && worker === Thread.currentThread()) {
                 CoreState.log("Aether core exited with code $exit")
                 stopAll("Core exited ($exit) — see log")
                 stopSelf()
             }
         } catch (e: Exception) {
-            if (!stopping) {
+            if (!stopping && worker === Thread.currentThread()) {
                 CoreState.log("ERROR: ${e.message}")
                 stopAll("Error: ${e.message}")
                 stopSelf()
@@ -210,7 +219,42 @@ class AetherVpnService : VpnService() {
         return tun
     }
 
+    private fun startZeptun(tun: ParcelFileDescriptor, options: Map<String,String>, mtu: Int, core: Process) {
+        val dir = applicationInfo.nativeLibraryDir
+        val name = "zeptun-" + java.util.UUID.randomUUID()
+        val child = synchronized(this) {
+            check(!stopping && coreProcess === core)
+            ProcessBuilder("$dir/libtunlauncher.so", name, "$dir/libzeptun.so", mtu.toString(), SOCKS_PORT.toString())
+                .directory(filesDir).redirectErrorStream(true).start().also { zeptunProcess = it }
+        }
+        sendTunnel(name, child, tun)
+        child.outputStream.bufferedWriter().use { it.write(options["proxy-auth-file"].orEmpty() + "\n") }
+        val ready = java.util.concurrent.CountDownLatch(1)
+        thread(name = "zeptun-log") {
+            try {
+                child.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { line ->
+                        CoreState.log(line)
+                        if (line.startsWith("Zeptun ") && line.endsWith(" configured")) ready.countDown()
+                    }
+                }
+            } catch (_: java.io.IOException) {
+                // A normal stop closes this pipe.
+            } finally {
+                val exit = child.waitFor()
+                ready.countDown()
+                if (!stopping && zeptunProcess === child) {
+                    CoreState.log("Zeptun exited ($exit)")
+                    core.destroy()
+                }
+            }
+        }
+        check(ready.await(8, java.util.concurrent.TimeUnit.SECONDS) && child.isAlive) { "Zeptun failed to start" }
+    }
+
+    @Synchronized
     private fun startBridge(tun: ParcelFileDescriptor, options: Map<String,String>, mtu: Int) {
+        check(!stopping && worker === Thread.currentThread())
         val hevConfig = File(filesDir, "hev.yml")
         val auth = options["proxy-auth-file"]?.let {
             "username: '" + it.substringBefore(':') + "'\n              password: '" + it.substringAfter(':') + "'"
@@ -238,6 +282,7 @@ class AetherVpnService : VpnService() {
         if (!TProxyService.TProxyStartService(hevConfig.absolutePath, fd)) {
             throw IllegalStateException("tun2socks (hev-socks5-tunnel) failed to start")
         }
+        hevActive = true
     }
 
     private fun waitForSocks(process: Process, authenticated: Boolean) {
@@ -271,7 +316,12 @@ class AetherVpnService : VpnService() {
     @Synchronized
     private fun stopAll(status: String) {
         stopping = true
-        try { TProxyService.TProxyStopService() } catch (_: Exception) {}
+        zeptunProcess?.destroyForcibly()
+        zeptunProcess = null
+        if (hevActive) {
+            hevActive = false
+            try { TProxyService.TProxyStopService() } catch (_: Exception) {}
+        }
         try { tunFd?.close() } catch (_: Exception) {}
         tunFd = null
         coreProcess?.let { p ->
@@ -293,7 +343,7 @@ class AetherVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        stopAll("Stopped")
+        if (!stopping) stopAll("Stopped")
         super.onDestroy()
     }
 
