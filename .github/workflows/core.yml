@@ -35,3 +35,24 @@ jobs:
           git apply ../patches/integration.patch
           cd aether
           cargo test --locked --lib -- handoff:: nat64:: snicheck:: routing:: psiphon:: idle_tick_tests close_reason_tests keepalive_tests --test-threads=1
+
+  zeptun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Noisemux/zeptun
+          ref: 87c8995d9a23b5a14c6b8df5b65648f173339b6a
+          path: zeptun
+          persist-credentials: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Exercise Zeptun UDP relay with and without SOCKS authentication
+        run: |
+          (cd zeptun && zig build -Dtarget=x86_64-linux-gnu -Doptimize=small)
+          gcc -Wall -Wextra -Werror -Izeptun/include native/zeptun.c zeptun/zig-out/lib/libzeptun.a -lpthread -lm -o /tmp/zeptun
+          python3 native/test-zeptun.py /tmp/zeptun

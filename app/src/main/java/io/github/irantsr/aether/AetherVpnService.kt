@@ -148,25 +148,36 @@ class AetherVpnService : VpnService() {
             CoreState.status = "Connecting (scanning for a gateway)…"
             waitForSocks(process, "proxy-auth-file" in options)
 
-            if (stopping) return
+            if (stopping || coreProcess !== process) return
             CoreState.status = "Starting VPN tunnel…"
             if (engine == "Zeptun") {
                 establishVpn(mtu, false).use { tun -> startZeptun(tun, options, mtu, process) }
             } else if (!native) {
-                val tun = establishVpn(mtu, false)
-                tunFd = tun
-                if (stopping) { tun.close(); return }
-                startBridge(tun, options, mtu)
+                synchronized(this) {
+                    if (stopping || coreProcess !== process) return
+                    val tun = establishVpn(mtu, false)
+                    tunFd = tun
+                    startBridge(tun, options, mtu)
+                }
             }
             if (stopping || coreProcess !== process) return
             CoreState.status = "Connected — $engine"
             CoreState.log(if (native) "Native TUN active" else "VPN via $engine → Aether SOCKS5 127.0.0.1:$SOCKS_PORT")
 
             // Stay alive until the core exits or the user stops us.
-            val exit = process.waitFor()
+            while (!process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                if (stopping || coreProcess !== process) return
+                if (engine == "hev" && !TProxyService.TProxyIsRunning()) error("hev stopped unexpectedly")
+            }
+            val exit = process.exitValue()
             if (!stopping && worker === Thread.currentThread()) {
                 CoreState.log("Aether core exited with code $exit")
                 stopAll("Core exited ($exit) — see log")
+                stopSelf()
+            }
+        } catch (e: LinkageError) {
+            if (!stopping && worker === Thread.currentThread()) {
+                stopAll("Cannot load VPN bridge: ${e.message}")
                 stopSelf()
             }
         } catch (e: Exception) {
@@ -277,9 +288,8 @@ class AetherVpnService : VpnService() {
             """.trimIndent() + "\n"
         )
         android.system.Os.chmod(hevConfig.absolutePath, 384)
-        val fd = tun.detachFd()
-        tunFd = null
-        if (!TProxyService.TProxyStartService(hevConfig.absolutePath, fd)) {
+        // hev borrows externally supplied descriptors until TProxyStopService joins its worker.
+        if (!TProxyService.TProxyStartService(hevConfig.absolutePath, tun.fd)) {
             throw IllegalStateException("tun2socks (hev-socks5-tunnel) failed to start")
         }
         hevActive = true
@@ -288,7 +298,7 @@ class AetherVpnService : VpnService() {
     private fun waitForSocks(process: Process, authenticated: Boolean) {
         val deadline = android.os.SystemClock.elapsedRealtime() + 240_000
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
-            if (stopping) return
+            if (stopping || coreProcess !== process) return
             if (!process.isAlive) {
                 throw IllegalStateException("Aether core exited early (code ${process.exitValue()}). See log above.")
             }

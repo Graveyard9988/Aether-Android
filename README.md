@@ -103,3 +103,17 @@ network idle timing, H3 keepalive and an experimental direct VpnService
 descriptor path. Native mode excludes the application UID, like hev, and
 sends the descriptor to a same-UID launcher. Keep the default bridge if
 the device does not support native TUN. Desktop drivers are not used.
+
+## VPN and power
+
+Open **TGIR0 options → VPN and power**, choose a TUN engine, save and reconnect.
+The default **hev** and optional **Zeptun** forward IPv4 packets to Aether's
+local SOCKS5 listener with matching credentials and MTU. **Native** passes
+the TUN descriptor directly to Aether. Previously saved native selections
+are retained. Only one engine is active per connection.
+
+**Turn off battery optimization** opens Android's exemption prompt. Android
+requires device-owner confirmation. The button reflects the current status
+when returning from Settings. If the prompt is unavailable the app opens
+the system battery list or the app details page. This setting does not
+override vendor-specific background process limits.
