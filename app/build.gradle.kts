@@ -50,6 +50,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(files("libs/hev-socks5-tunnel.aar"))
     implementation("com.google.android.material:material:1.12.0")
 }

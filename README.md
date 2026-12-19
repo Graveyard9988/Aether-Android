@@ -61,3 +61,13 @@ AGPL-3.0, same as Aether. See `LICENSE`. The Aether core is by
 [CluvexStudio](https://github.com/CluvexStudio/Aether); this app is an
 independent client shell around the TGIR0 build. hev-socks5-tunnel is MIT
 licensed (see `THIRD_PARTY.md`).
+
+## Local services and files
+
+Optional services listen on loopback. DNS and Fake-IP require a client pointed at
+the selected port. The control API uses a bearer token. Any local app can reach
+loopback, so protect the SOCKS listener with a unique user:password pair.
+The VPN bridge receives matching credentials. Values are saved in private app
+storage, not encrypted separately. Reset a group and reconnect to remove its
+generated inputs. Only paste trusted profiles, which can configure additional
+listeners independently. Android uses VpnService instead of desktop TUN drivers.

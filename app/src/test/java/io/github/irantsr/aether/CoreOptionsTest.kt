@@ -1,0 +1,42 @@
+package io.github.irantsr.aether
+
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Test
+
+class CoreOptionsTest {
+    private val fields = CoreOptions.groups.values.flatten()
+    private fun field(key: String) = fields.single { it.key == key }
+
+    @Test fun settingsAreStable() {
+        assertEquals(9, Settings.MODES.size)
+        assertEquals(Settings.MODE_SHORT.size, Settings.MODE_DESC.size)
+        assertEquals(listOf("Auto","NL","GB","FI","US","off"), Settings.NAT64.take(6))
+        assertEquals(fields.size, fields.distinctBy { it.key }.size)
+        assertTrue(fields.all { it.valid("") })
+        assertTrue(8 in field("fragment-mode").modes)
+        assertFalse(8 in field("handoff").modes)
+        assertFalse(3 in field("quic-cc").modes)
+    }
+
+    @Test fun rejectsInvalidSettings() {
+        assertFalse(field("h2-pool").valid("9"))
+        assertTrue(field("h2-pool").valid("8"))
+        assertFalse(field("masque-ports").valid("443,65536"))
+        assertFalse(field("quic-migrate-secs").valid("4"))
+        assertFalse(field("proxy-auth-file").valid("u:p'"))
+        assertNotNull(CoreOptions.validate(mapOf("api-listen" to "8080")))
+        assertNotNull(CoreOptions.validate(mapOf("dns-listen" to "1819")))
+        assertNotNull(CoreOptions.validate(mapOf("handoff" to "nat64", "oob-h2" to "on")))
+    }
+
+    @Test fun argumentsRespectDependencies() {
+        val dir = java.nio.file.Files.createTempDirectory("options").toFile()
+        try {
+            val args = mutableListOf<String>()
+            CoreOptions.append(args, mapOf("fragment-size" to "12", "ephemeral" to "on",
+                "log-file" to "on", "dns-listen" to "5353", "dns-fakeip" to "on"), dir)
+            assertEquals(listOf("--ephemeral","--dns-listen","127.0.0.1:5353","--dns-fakeip"), args)
+        } finally { dir.deleteRecursively() }
+    }
+}

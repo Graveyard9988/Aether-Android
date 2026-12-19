@@ -42,6 +42,7 @@ class AetherVpnService : VpnService() {
             val prefs = Settings.prefs(this)
             val mode = prefs.getInt("mode", 0).coerceIn(Settings.MODES.indices)
             val options = CoreOptions.values(prefs, mode)
+            CoreOptions.validate(options)?.let { error(it) }
             val handshakeVia = Settings.normalizeHandshake(
                 prefs.getString("handshakeVia", "DE")?.trim().orEmpty()
             )
@@ -77,12 +78,11 @@ class AetherVpnService : VpnService() {
             if (mode in setOf(4,5,6,8) && inner != "Auto") {
                 args += listOf("--nat64", inner)
             }
-            if (sni.isNotEmpty() && mode in setOf(0, 1, 2, 4, 6, 7, 8)) {
+            if ("masque-sni-file" !in options && sni.isNotEmpty() && mode in setOf(0, 1, 2, 4, 6, 7, 8)) {
                 args += listOf("--masque-sni", sni)
             }
             args += listOf(
                 "--bind", "127.0.0.1:$SOCKS_PORT",
-
                 "--scan", scan,
                 "--noize", noize
             )
@@ -147,6 +147,9 @@ class AetherVpnService : VpnService() {
             tunFd = tun
 
             val hevConfig = File(filesDir, "hev.yml")
+            val auth = options["proxy-auth-file"]?.let {
+                "username: '" + it.substringBefore(':') + "'\n                  password: '" + it.substringAfter(':') + "'"
+            }.orEmpty()
             hevConfig.writeText(
                 """
                 tunnel:
@@ -158,11 +161,13 @@ class AetherVpnService : VpnService() {
                   port: $SOCKS_PORT
                   address: 127.0.0.1
                   udp: 'udp'
+                  $auth
                 misc:
                   log-file: stderr
                   log-level: warn
                 """.trimIndent() + "\n"
             )
+            android.system.Os.chmod(hevConfig.absolutePath, 384)
             val fd = tun.detachFd()
             tunFd = null
             if (!TProxyService.TProxyStartService(hevConfig.absolutePath, fd)) {

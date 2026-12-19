@@ -13,12 +13,17 @@ object CoreOptions {
         val key: String, val label: String, val modes: Set<Int> = (0..8).toSet(),
         val choices: String = "", val range: IntRange? = null
     ) {
+        val multiline get() = key in setOf("routes", "rules", "masque-sni-file", "profile-file")
+        val secret get() = key in setOf("proxy-auth-file", "api-token-file", "oob-proxy")
         fun valid(value: String): Boolean {
             if (value.isEmpty()) return true
+            if (multiline) return value.length <= 262144 && !value.contains(0.toChar())
             if (value.startsWith("-") || value.any { it.isISOControl() }) return false
             if (choices.isNotEmpty()) return value in choices.split(" ")
             if (range != null) return value.toIntOrNull()?.let { it in range } == true
             return when (key) {
+                "proxy-auth-file" -> value.matches(Regex("[a-zA-Z0-9._-]{1,255}:[a-zA-Z0-9._-]{1,255}"))
+                "api-token-file" -> value.matches(Regex("[a-zA-Z0-9._-]{16,256}"))
                 "wg-ports", "masque-ports" -> value.split(',').all { (it.toIntOrNull() ?: 0) in 1..65535 }
                 "scan-max-bytes" -> value.matches(Regex("[1-9][0-9]*[KM]?"))
                 "quic-migrate-secs" -> value == "0" || (value.toIntOrNull() ?: 0) >= 5
@@ -56,6 +61,7 @@ object CoreOptions {
             Field("fragment-size", "Chunk bytes • 8-16", h2),
             Field("fragment-delay", "Fragment delay (ms)", h2, range=0..60000),
             Field("no-fragment-sni", "Disable SNI split", h2, "on"),
+            Field("masque-sni-file", "SNI entries • one per line", masque),
             Field("tls-profile", "TLS profile", masque, "chrome chrome-chacha20 chrome-legacy firefox safari semi-go semi-python random"),
             Field("tls-chrome-pq", "Chrome PQ", masque, "on")
         ),
@@ -75,7 +81,23 @@ object CoreOptions {
             Field("route-direct", "Bypass VPN for these destinations"),
             Field("route-proxy", "Force tunnel list")
         ),
+        "Local services" to listOf(
+            Field("proxy-auth-file", "SOCKS user:password • letters, digits, . _ -"),
+            Field("allow-from", "Allowed clients • include 127.0.0.1"),
+            Field("dns-listen", "Loopback DNS port", range=1024..65535),
+            Field("dns-fakeip", "Fake-IP for local DNS clients", choices="on"),
+            Field("dns-fakeip-cidr", "Fake-IP network • 198.18.0.0/15"),
+            Field("api-listen", "Loopback API and metrics port", range=1024..65535),
+            Field("api-token-file", "Bearer token • at least 16 characters")
+        ),
+        "Profiles and rule files" to listOf(
+            Field("profile-file", "Trusted TOML or JSON only • can change listeners and routes"),
+            Field("routes", "Routes • [block], [direct], [proxy] sections"),
+            Field("rule-action", "Rule list action", choices="block direct proxy"),
+            Field("rules", "Rule list • one entry per line")
+        ),
         "Logging" to listOf(
+            Field("log-level", "Detail", choices="error warn info debug trace"),
             Field("log-format", "Format", choices="text json"),
             Field("log-redact", "Redaction", choices="off safe strict"),
             Field("log-file", "Save private rotating log", choices="on"),
@@ -92,10 +114,41 @@ object CoreOptions {
 
     fun bootstrap(v: Map<String,String>) = listOf("oob-h2","oob-region","oob-proxy").any { it in v }
 
+    fun validate(v: Map<String,String>): String? {
+        val ports = listOfNotNull(v["api-listen"], v["dns-listen"]).map { it.toInt() }
+        return when {
+            listOf("handoff","oob-h2","oob-region","oob-proxy").count { it in v } > 1 ->
+                "Reset the other handshake or bootstrap first"
+            1819 in ports || ports.distinct().size != ports.size -> "Choose different ports and avoid 1819"
+            "api-listen" in v && "api-token-file" !in v -> "Set a bearer token first"
+            "dns-fakeip" in v && "dns-listen" !in v -> "Set the local DNS port first"
+            "allow-from" in v && "127.0.0.1" !in v.getValue("allow-from").split(",") -> "Include 127.0.0.1 for the VPN"
+            ("rules" in v) != ("rule-action" in v) -> "Set both rule list and action"
+            else -> null
+        }
+    }
+
     fun append(args: MutableList<String>, v: Map<String,String>, dir: File) {
+        for (field in byKey.values.filter { it.secret || it.multiline }) {
+            if (field.key !in v) File(dir, "input-" + field.key).delete()
+        }
         for ((key, value) in v) {
             when (key) {
-                "handoff", "inner" -> continue
+                "handoff", "inner", "rule-action" -> continue
+                "api-listen", "dns-listen" -> {
+                    args += listOf("--$key", "127.0.0.1:$value")
+                    continue
+                }
+                "dns-fakeip-cidr" -> if ("dns-fakeip" !in v) continue
+                "api-token-file", "proxy-auth-file", "profile-file", "routes", "rules", "masque-sni-file" -> {
+                    val file = File(dir, "input-$key")
+                    file.writeText(value)
+                    android.system.Os.chmod(file.absolutePath, 384)
+                    if (key == "rules") {
+                        args += listOf("--route-ruleset", v.getValue("rule-action") + ":" + file.absolutePath)
+                    } else args += listOf("--$key", file.absolutePath)
+                    continue
+                }
                 "log-file" -> {
                     if ("ephemeral" !in v) args += listOf("--log-file", File(dir,"core.log").absolutePath)
                     continue

@@ -594,15 +594,22 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(12))
         }
-        form.addView(text("Blank = core default. NAT64 handshake or bootstrap overrides Foreign exit. Select only one.", 13f))
+        val hint = when (title) {
+            "Local services" -> "Other apps can reach loopback. DNS serves explicit clients only. Use strong, unique credentials."
+            "Gateway and scan", "HTTP/3 and QUIC" -> "NAT64 handshake or bootstrap overrides Foreign exit. Select only one."
+            "Profiles and rule files" -> "Paste only your own trusted settings. Direct rules bypass the VPN."
+            else -> "Blank = core default. Save and reconnect to apply."
+        }
+        form.addView(text(hint, 13f))
         val inputs = mutableMapOf<CoreOptions.Field, () -> String>()
         for (field in fields) {
             val current = prefs.getString("core."+field.key, "").orEmpty()
             form.addView(text(field.label, 15f, textMain, true).apply { setPadding(0,dp(16),0,0) })
             if (field.choices.isEmpty()) {
                 val input = EditText(this).apply {
-                    setSingleLine(true)
-                    if (field.key == "oob-proxy") inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    setSingleLine(!field.multiline)
+                    if (field.multiline) minLines = 3
+                    if (field.secret) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                     setText(current)
                 }
                 form.addView(input)
@@ -633,8 +640,8 @@ class MainActivity : AppCompatActivity() {
                 edit.putString("core."+field.key, value)
                 if (value.isBlank()) next.remove(field.key) else next[field.key] = value
             }
-            if (listOf("handoff","oob-h2","oob-region","oob-proxy").count { it in next } > 1) {
-                android.widget.Toast.makeText(this, "Reset the other handshake or bootstrap first", android.widget.Toast.LENGTH_LONG).show()
+            CoreOptions.validate(next)?.let { problem ->
+                android.widget.Toast.makeText(this, problem, android.widget.Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
             edit.apply()
