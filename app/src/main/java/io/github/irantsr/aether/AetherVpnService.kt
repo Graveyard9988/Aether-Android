@@ -40,15 +40,16 @@ class AetherVpnService : VpnService() {
     private fun runTunnel() {
         try {
             val prefs = Settings.prefs(this)
-            val mode = prefs.getInt("mode", 0)
+            val mode = prefs.getInt("mode", 0).coerceIn(Settings.MODES.indices)
+            val options = CoreOptions.values(prefs, mode)
             val handshakeVia = Settings.normalizeHandshake(
                 prefs.getString("handshakeVia", "DE")?.trim().orEmpty()
             )
             val useHandshake = prefs.getBoolean("useHandshake", true)
-            val nat64 = Settings.NAT64[prefs.getInt("nat64", 0)]
+            val nat64 = Settings.NAT64[prefs.getInt("nat64", 0).coerceIn(Settings.NAT64.indices)]
             val sni = prefs.getString("sni", "")?.trim().orEmpty()
-            val scan = Settings.SCAN[prefs.getInt("scan", 0)]
-            val noize = Settings.NOIZE[prefs.getInt("noize", 0)]
+            val scan = Settings.SCAN[prefs.getInt("scan", 0).coerceIn(Settings.SCAN.indices)]
+            val noize = Settings.NOIZE[prefs.getInt("noize", 0).coerceIn(Settings.NOIZE.indices)]
 
             val binary = File(applicationInfo.nativeLibraryDir, "libaether.so")
             if (!binary.exists()) throw IllegalStateException("Aether core binary missing: ${binary.absolutePath}")
@@ -63,26 +64,33 @@ class AetherVpnService : VpnService() {
                 4 -> { args += "--gool" }
                 5 -> { args += "--gool-classic" }
                 6 -> { args += "--mim" }
+                7 -> args += listOf("--masque", "--auto")
+                8 -> args += listOf("--mim", "--h2")
             }
             val handshakeModes = setOf(0, 1, 4, 6)
-            if (useHandshake && handshakeVia.isNotEmpty() && mode in handshakeModes) {
+            if ("handoff" in options) {
+                args += listOf("--handshake-via", options.getValue("handoff"))
+            } else if (!CoreOptions.bootstrap(options) && useHandshake && handshakeVia.isNotEmpty() && mode in handshakeModes) {
                 args += listOf("--handshake-via", handshakeVia)
             }
-            if (mode == 4 && nat64 != "Auto") {
-                args += listOf("--nat64", nat64)
+            val inner = options["inner"] ?: nat64
+            if (mode in setOf(4,5,6,8) && inner != "Auto") {
+                args += listOf("--nat64", inner)
             }
-            if (sni.isNotEmpty() && mode in setOf(0, 1, 2, 4, 6)) {
+            if (sni.isNotEmpty() && mode in setOf(0, 1, 2, 4, 6, 7, 8)) {
                 args += listOf("--masque-sni", sni)
             }
             args += listOf(
                 "--bind", "127.0.0.1:$SOCKS_PORT",
-                "--config", configFile.absolutePath,
+
                 "--scan", scan,
                 "--noize", noize
             )
 
+            if ("ephemeral" !in options) args += listOf("--config", configFile.absolutePath)
+            CoreOptions.append(args, options, filesDir)
             CoreState.status = "Starting Aether core…"
-            CoreState.log("$ " + args.joinToString(" "))
+            CoreState.log("TGIR0 52e295c • " + Settings.MODE_SHORT[mode])
             val pb = ProcessBuilder(args)
                 .directory(filesDir)
                 .redirectErrorStream(true)

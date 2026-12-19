@@ -18,11 +18,11 @@ object Settings {
         "WireGuard",
         "gool — WireGuard over MASQUE",
         "gool-classic — nested WireGuard",
-        "mim — MASQUE in MASQUE"
+        "mim — MASQUE in MASQUE", "MASQUE automatic", "mim HTTP/2"
     )
     val MODE_SHORT = listOf(
         "MASQUE h3 ✦", "MASQUE h3", "MASQUE h2", "WireGuard",
-        "gool", "gool-classic", "mim"
+        "gool", "gool-classic", "mim", "Auto", "mim HTTP/2"
     )
     val MODE_DESC = listOf(
         "Foreign exit IP — handshake abroad, traffic direct",
@@ -31,11 +31,11 @@ object Settings {
         "Classic WireGuard tunnel",
         "WireGuard inside MASQUE — NAT64 exit country",
         "Nested WireGuard (warp-in-warp)",
-        "MASQUE inside MASQUE"
+        "MASQUE inside MASQUE", "Automatic MASQUE transport", "mim HTTP/2"
     )
-    val NAT64 = listOf("Auto", "NL", "GB", "FI", "US", "off")
-    val SCAN = listOf("balanced", "turbo", "thorough", "stealth", "ironclad")
-    val NOIZE = listOf("balanced", "light", "aggressive", "off")
+    val NAT64 = listOf("Auto", "NL", "GB", "FI", "US", "off", "DE")
+    val SCAN = listOf("balanced", "turbo", "thorough", "stealth", "ironclad", "verified")
+    val NOIZE = listOf("balanced", "light", "aggressive", "off", "dtls", "stun", "0rtt", "dns", "ntp", "ikev2", "quic", "stealth", "firewall")
 
     /**
      * Countries Psiphon can actually leave from, as reported by the core in

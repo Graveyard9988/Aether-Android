@@ -233,7 +233,7 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 addView(text("Aether", 28f, textMain, bold = true))
-                addView(text("WARP tunnel  •  core v2.5.0  •  VPN mode", 12.5f, textMuted)
+                addView(text("WARP tunnel  •  core TGIR0 52e295c  •  VPN mode", 12.5f, textMuted)
                     .apply { setPadding(0, dp(4), 0, 0) })
             })
             statusPill = text("●  Stopped", 12f, textMuted, bold = true).apply {
@@ -388,7 +388,7 @@ class MainActivity : AppCompatActivity() {
         // ---- gool NAT64 ----
         root.addView(card(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(sectionHeader("🛡️", "gool exit country", "NAT64 country for WireGuard-over-MASQUE"))
+            addView(sectionHeader("🛡️", "Inner NAT64", "gool, gool-classic and mim • custom value takes priority"))
             val labels = Settings.NAT64.map { v ->
                 when (v) {
                     "Auto" -> "🌐 Auto"
@@ -402,6 +402,21 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(14) }
+            })
+        }))
+
+        root.addView(card(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sectionHeader("⚙", "TGIR0 options", "Choose a mode first. Reconnect after changes."))
+            CoreOptions.groups.forEach { (title, fields) ->
+                addView(MaterialButton(this@MainActivity).apply {
+                    text = title
+                    setOnClickListener { showOptions(title, fields.filter { modeIdx in it.modes }) }
+                })
+            }
+            addView(MaterialButton(this@MainActivity).apply {
+                text = "Network diagnostics"
+                setOnClickListener { showDoctor() }
             })
         }))
 
@@ -421,7 +436,7 @@ class MainActivity : AppCompatActivity() {
             sniEdit = TextInputEditText(this@MainActivity).apply {
                 setText(prefs.getString("sni", "") ?: "")
                 inputType = InputType.TYPE_CLASS_TEXT
-                isSingleLine = true
+                setSingleLine(true)
                 setTextColor(textMain)
             }
             sniLayout.addView(sniEdit)
@@ -485,7 +500,7 @@ class MainActivity : AppCompatActivity() {
             addView(logScroll)
         }))
 
-        root.addView(text("Aether core v2.5.0  •  AGPL-3.0  •  app 2.5.0-app6", 11.5f, textMuted).apply {
+        root.addView(text("Aether core TGIR0 52e295c  •  AGPL-3.0  •  app 7", 11.5f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(22), 0, 0)
         })
@@ -559,15 +574,110 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSummary() {
         val parts = mutableListOf(Settings.MODE_DESC[modeIdx])
-        if (useHandshake && modeIdx in setOf(0, 1, 4, 6)) {
+        val values = CoreOptions.values(Settings.prefs(this), modeIdx)
+        if ("handoff" in values) parts += "Handshake " + values["handoff"]
+        else if (CoreOptions.bootstrap(values)) parts += "Out-of-band bootstrap"
+        else if (useHandshake && modeIdx in setOf(0, 1, 4, 6)) {
             val c = Settings.country(handshakeValue)
             parts += if (c != null) "exit ${c.flag} ${c.nameEn}" else "handshake via custom proxy"
         }
-        if (modeIdx == 4 && Settings.NAT64[nat64Idx] != "Auto") {
-            val v = Settings.NAT64[nat64Idx]
-            parts += "NAT64 ${Settings.flag(v)} $v"
+        if (modeIdx in setOf(4,5,6,8)) {
+            val v = values["inner"] ?: Settings.NAT64[nat64Idx]
+            parts += "NAT64 $v"
         }
         summaryText.text = parts.joinToString("  •  ")
+    }
+
+    private fun showOptions(title: String, fields: List<CoreOptions.Field>) {
+        val prefs = Settings.prefs(this)
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        form.addView(text("Blank = core default. NAT64 handshake or bootstrap overrides Foreign exit. Select only one.", 13f))
+        val inputs = mutableMapOf<CoreOptions.Field, () -> String>()
+        for (field in fields) {
+            val current = prefs.getString("core."+field.key, "").orEmpty()
+            form.addView(text(field.label, 15f, textMain, true).apply { setPadding(0,dp(16),0,0) })
+            if (field.choices.isEmpty()) {
+                val input = EditText(this).apply {
+                    setSingleLine(true)
+                    if (field.key == "oob-proxy") inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    setText(current)
+                }
+                form.addView(input)
+                inputs[field] = { input.text.toString().trim() }
+            } else {
+                val choices = listOf("") + field.choices.split(" ")
+                var selected = choices.indexOf(current).coerceAtLeast(0)
+                form.addView(chipGroup(listOf("Default") + choices.drop(1), selected) { selected = it })
+                inputs[field] = { choices[selected] }
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(title)
+            .setView(ScrollView(this).apply { addView(form) })
+            .setPositiveButton("Save", null).setNegativeButton("Cancel", null)
+            .setNeutralButton("Reset group") { _, _ ->
+                prefs.edit().apply { fields.forEach { remove("core."+it.key) } }.apply()
+                updateSummary()
+            }.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val next = CoreOptions.values(prefs, modeIdx).toMutableMap()
+            val edit = prefs.edit()
+            for ((field, read) in inputs) {
+                val value = read()
+                if (!field.valid(value)) {
+                    android.widget.Toast.makeText(this, "Check " + field.label, android.widget.Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                edit.putString("core."+field.key, value)
+                if (value.isBlank()) next.remove(field.key) else next[field.key] = value
+            }
+            if (listOf("handoff","oob-h2","oob-region","oob-proxy").count { it in next } > 1) {
+                android.widget.Toast.makeText(this, "Reset the other handshake or bootstrap first", android.widget.Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            edit.apply()
+            updateSummary()
+            dialog.dismiss()
+        }
+    }
+
+    private fun showDoctor() {
+        val flags = listOf("--dpi", "--nat64", "--json")
+        val enabled = BooleanArray(flags.size)
+        AlertDialog.Builder(this).setTitle("Run network probes")
+            .setMultiChoiceItems(arrayOf("DPI", "NAT64", "JSON output"), enabled) { _, i, on -> enabled[i] = on }
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Run") { _, _ ->
+                val args = listOf(applicationInfo.nativeLibraryDir + "/libaether.so", "doctor") +
+                    flags.filterIndexed { i, _ -> enabled[i] }
+                val report = AlertDialog.Builder(this).setTitle("Network diagnostics")
+                    .setMessage("Testing…").setNegativeButton("Close", null).show()
+                val process = java.util.concurrent.atomic.AtomicReference<java.lang.Process>()
+                val closed = java.util.concurrent.atomic.AtomicBoolean()
+                report.setOnDismissListener {
+                    closed.set(true)
+                    process.get()?.destroyForcibly()
+                }
+                kotlin.concurrent.thread {
+                    val result = runCatching {
+                        val builder = ProcessBuilder(args).directory(filesDir).redirectErrorStream(true)
+                        builder.environment()["HOME"] = filesDir.absolutePath
+                        builder.environment()["TMPDIR"] = cacheDir.absolutePath
+                        val child = builder.start()
+                        process.set(child)
+                        if (closed.get()) child.destroyForcibly()
+                        val timer = kotlin.concurrent.thread {
+                            if (!child.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)) child.destroyForcibly()
+                        }
+                        val output = child.inputStream.bufferedReader().use { it.readText() }
+                        timer.join()
+                        output + "\nExit " + child.waitFor()
+                    }.getOrElse { it.message ?: "Diagnostics failed" }
+                    runOnUiThread { if (!isDestroyed && report.isShowing) report.setMessage(result) }
+                }
+            }.show()
     }
 
     private fun showCountryPicker() {
@@ -587,7 +697,7 @@ class MainActivity : AppCompatActivity() {
         val search = EditText(this).apply {
             hint = "Search country…"
             inputType = InputType.TYPE_CLASS_TEXT
-            isSingleLine = true
+            setSingleLine(true)
             setTextColor(textMain)
             setHintTextColor(textMuted)
             background = rounded(surface2, 16, outline)
@@ -674,7 +784,7 @@ class MainActivity : AppCompatActivity() {
         val input = EditText(this).apply {
             hint = "socks5://127.0.0.1:1080"
             inputType = InputType.TYPE_CLASS_TEXT
-            isSingleLine = true
+            setSingleLine(true)
             if (Settings.country(handshakeValue) == null) setText(handshakeValue)
             setSelection(text.length)
         }
