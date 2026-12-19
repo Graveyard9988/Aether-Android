@@ -233,7 +233,7 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 addView(text("Aether", 28f, textMain, bold = true))
-                addView(text("WARP tunnel  •  core TGIR0 52e295c  •  VPN mode", 12.5f, textMuted)
+                addView(text("WARP tunnel  •  core TGIR0 52e295c + patches  •  VPN mode", 12.5f, textMuted)
                     .apply { setPadding(0, dp(4), 0, 0) })
             })
             statusPill = text("●  Stopped", 12f, textMuted, bold = true).apply {
@@ -415,6 +415,29 @@ class MainActivity : AppCompatActivity() {
                 })
             }
             addView(MaterialButton(this@MainActivity).apply {
+                text = "Check SNI latency"
+                setOnClickListener {
+                    val names = EditText(this@MainActivity).apply { setText(sniEdit.text.toString().ifBlank { "auto" }) }
+                    AlertDialog.Builder(this@MainActivity).setTitle("SNI names or auto")
+                        .setMessage("Opens real MASQUE connections and may register a WARP identity.")
+                        .setView(names).setNegativeButton("Cancel", null)
+                        .setPositiveButton("Test") { _, _ ->
+                            runProbe("SNI latency", listOf("--masque", if (modeIdx in setOf(2,8)) "--h2" else "--h3",
+                                "--config", java.io.File(filesDir,"aether.toml").absolutePath,
+                                "--sni-check", names.text.toString().trim().ifEmpty { "auto" }))
+                        }.show()
+                }
+            })
+            addView(MaterialButton(this@MainActivity).apply {
+                text = "Check API health"
+                setOnClickListener {
+                    val port = CoreOptions.values(prefs, modeIdx)["api-listen"]
+                    if (port == null) android.widget.Toast.makeText(this@MainActivity,
+                        "Enable the API in Local services and reconnect first", android.widget.Toast.LENGTH_LONG).show()
+                    else runProbe("API health", listOf("--healthcheck", "127.0.0.1:$port"))
+                }
+            })
+            addView(MaterialButton(this@MainActivity).apply {
                 text = "Network diagnostics"
                 setOnClickListener { showDoctor() }
             })
@@ -500,7 +523,7 @@ class MainActivity : AppCompatActivity() {
             addView(logScroll)
         }))
 
-        root.addView(text("Aether core TGIR0 52e295c  •  AGPL-3.0  •  app 7", 11.5f, textMuted).apply {
+        root.addView(text("Aether core TGIR0 52e295c + patches  •  AGPL-3.0  •  app 7", 11.5f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(22), 0, 0)
         })
@@ -621,6 +644,22 @@ class MainActivity : AppCompatActivity() {
                 inputs[field] = { choices[selected] }
             }
         }
+        inputs.keys.firstOrNull { it.key == "config-json" }?.let { field ->
+            for ((label, command) in listOf("Validate core JSON" to "--validate-config", "Preview redacted JSON" to "--config-json")) {
+                form.addView(MaterialButton(this).apply {
+                    text = label
+                    setOnClickListener {
+                        val value = inputs.getValue(field)().trim()
+                        if (!field.valid(value) || value.isEmpty()) return@setOnClickListener
+                        val file = java.io.File.createTempFile("validate", ".json", cacheDir)
+                        file.writeText(value)
+                        val flags = listOf(command, file.absolutePath) +
+                            if (command == "--config-json") listOf("--dump-config") else emptyList()
+                        runProbe(label, flags, file)
+                    }
+                })
+            }
+        }
         val dialog = AlertDialog.Builder(this).setTitle(title)
             .setView(ScrollView(this).apply { addView(form) })
             .setPositiveButton("Save", null).setNegativeButton("Cancel", null)
@@ -657,34 +696,38 @@ class MainActivity : AppCompatActivity() {
             .setMultiChoiceItems(arrayOf("DPI", "NAT64", "JSON output"), enabled) { _, i, on -> enabled[i] = on }
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Run") { _, _ ->
-                val args = listOf(applicationInfo.nativeLibraryDir + "/libaether.so", "doctor") +
-                    flags.filterIndexed { i, _ -> enabled[i] }
-                val report = AlertDialog.Builder(this).setTitle("Network diagnostics")
-                    .setMessage("Testing…").setNegativeButton("Close", null).show()
-                val process = java.util.concurrent.atomic.AtomicReference<java.lang.Process>()
-                val closed = java.util.concurrent.atomic.AtomicBoolean()
-                report.setOnDismissListener {
-                    closed.set(true)
-                    process.get()?.destroyForcibly()
-                }
-                kotlin.concurrent.thread {
-                    val result = runCatching {
-                        val builder = ProcessBuilder(args).directory(filesDir).redirectErrorStream(true)
-                        builder.environment()["HOME"] = filesDir.absolutePath
-                        builder.environment()["TMPDIR"] = cacheDir.absolutePath
-                        val child = builder.start()
-                        process.set(child)
-                        if (closed.get()) child.destroyForcibly()
-                        val timer = kotlin.concurrent.thread {
-                            if (!child.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)) child.destroyForcibly()
-                        }
-                        val output = child.inputStream.bufferedReader().use { it.readText() }
-                        timer.join()
-                        output + "\nExit " + child.waitFor()
-                    }.getOrElse { it.message ?: "Diagnostics failed" }
-                    runOnUiThread { if (!isDestroyed && report.isShowing) report.setMessage(result) }
-                }
+                runProbe("Network diagnostics", listOf("doctor") + flags.filterIndexed { i, _ -> enabled[i] })
             }.show()
+    }
+
+    private fun runProbe(title: String, flags: List<String>, temporary: java.io.File? = null) {
+        val args = listOf(applicationInfo.nativeLibraryDir + "/libaether.so") + flags
+        val report = AlertDialog.Builder(this).setTitle(title)
+            .setMessage("Testing…").setNegativeButton("Close", null).show()
+        val process = java.util.concurrent.atomic.AtomicReference<java.lang.Process>()
+        val closed = java.util.concurrent.atomic.AtomicBoolean()
+        report.setOnDismissListener {
+            closed.set(true)
+            process.get()?.destroyForcibly()
+        }
+        kotlin.concurrent.thread {
+            val result = runCatching {
+                val builder = ProcessBuilder(args).directory(filesDir).redirectErrorStream(true)
+                builder.environment()["HOME"] = filesDir.absolutePath
+                builder.environment()["TMPDIR"] = cacheDir.absolutePath
+                val child = builder.start()
+                process.set(child)
+                if (closed.get()) child.destroyForcibly()
+                val timer = kotlin.concurrent.thread {
+                    if (!child.waitFor(if ("--sni-check" in flags) 600L else 120L, java.util.concurrent.TimeUnit.SECONDS)) child.destroyForcibly()
+                }
+                val output = child.inputStream.bufferedReader().use { it.readText() }
+                timer.join()
+                output + "\nExit " + child.waitFor()
+            }.getOrElse { it.message ?: "Diagnostics failed" }
+            temporary?.delete()
+            runOnUiThread { if (!isDestroyed && report.isShowing) report.setMessage(result) }
+        }
     }
 
     private fun showCountryPicker() {

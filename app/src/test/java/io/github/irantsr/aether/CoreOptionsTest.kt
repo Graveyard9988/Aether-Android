@@ -40,3 +40,17 @@ class CoreOptionsTest {
         } finally { dir.deleteRecursively() }
     }
 }
+
+class HandoffTest {
+    @Test fun optionsAreSeparatedFromEnvironmentVariables() {
+        val dir = java.nio.file.Files.createTempDirectory("handoff").toFile()
+        try {
+            val args = mutableListOf<String>()
+            CoreOptions.append(args, mapOf("native" to "on", "psiphon-tactics" to "0",
+                "release-helper" to "on", "h3-keepalive" to "25", "idle-tick" to "750",
+                "ip" to "v6", "offline-guard" to "off"), dir)
+            assertEquals(listOf("--psiphon-tactics","0","--ip","v6","--offline-guard","off"), args)
+            assertNotNull(CoreOptions.validate(mapOf("handoff" to "nat64:DE", "ip" to "v6")))
+        } finally { dir.deleteRecursively() }
+    }
+}

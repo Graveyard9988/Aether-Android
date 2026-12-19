@@ -90,7 +90,7 @@ class AetherVpnService : VpnService() {
             if ("ephemeral" !in options) args += listOf("--config", configFile.absolutePath)
             CoreOptions.append(args, options, filesDir)
             CoreState.status = "Starting Aether core…"
-            CoreState.log("TGIR0 52e295c • " + Settings.MODE_SHORT[mode])
+            CoreState.log("TGIR0 52e295c + patches • " + Settings.MODE_SHORT[mode])
             val pb = ProcessBuilder(args)
                 .directory(filesDir)
                 .redirectErrorStream(true)
@@ -114,8 +114,24 @@ class AetherVpnService : VpnService() {
             }
             val psiphonDir = File(filesDir, "psiphon").apply { mkdirs() }
             pb.environment()["AETHER_PSIPHON_DIR"] = psiphonDir.absolutePath
+            val mtu = options["tun-mtu"]?.toInt() ?: 1400
+            val native = "native" in options
+            val socketName = "aether-" + java.util.UUID.randomUUID()
+            options["idle-tick"]?.let { pb.environment()["AETHER_NETSTACK_IDLE_TICK_MS"] = it }
+            options["h3-keepalive"]?.let { pb.environment()["AETHER_MASQUE_H3_KEEPALIVE_SECS"] = it }
+            if ("release-helper" in options) pb.environment()["AETHER_RELEASE_HELPER"] = "1"
+            if (native) {
+                args += listOf("--tun-ipv4", "172.19.0.1/30", "--tun-ipv6", "fd00:19::1/126")
+                if ("tun-mtu" !in options) args += listOf("--tun-mtu", mtu.toString())
+                pb.command(listOf(File(nativeDir, "libtunlauncher.so").absolutePath, socketName) + args)
+            }
+            if (stopping) return
             val process = pb.start()
             coreProcess = process
+            if (stopping) { process.destroyForcibly(); return }
+            if (native) {
+                establishVpn(mtu, true).use { tun -> sendTunnel(socketName, process, tun) }
+            }
             thread(name = "aether-log") {
                 try {
                     process.inputStream.bufferedReader().forEachLine { CoreState.log(it) }
@@ -128,54 +144,14 @@ class AetherVpnService : VpnService() {
 
             if (stopping) return
             CoreState.status = "Starting VPN tunnel…"
-            val builder = Builder()
-                .setSession("Aether")
-                .setMtu(1400)
-                .addAddress("172.19.0.1", 30)
-                .addRoute("0.0.0.0", 0)
-                .addDnsServer("1.1.1.1")
-                .addDnsServer("8.8.8.8")
-            try {
-                // The core runs under our uid; keep our own traffic out of the
-                // tunnel so the core does not loop into itself.
-                builder.addDisallowedApplication(packageName)
-            } catch (e: Exception) {
-                CoreState.log("addDisallowedApplication failed: ${e.message}")
+            if (!native) {
+                val tun = establishVpn(mtu, false)
+                tunFd = tun
+                if (stopping) { tun.close(); return }
+                startBridge(tun, options, mtu)
             }
-            val tun = builder.establish()
-                ?: throw IllegalStateException("VPN establish() returned null. If the app cannot start its service on HyperOS/MIUI, enable Autostart and set battery usage to unrestricted, then retry.")
-            tunFd = tun
-
-            val hevConfig = File(filesDir, "hev.yml")
-            val auth = options["proxy-auth-file"]?.let {
-                "username: '" + it.substringBefore(':') + "'\n                  password: '" + it.substringAfter(':') + "'"
-            }.orEmpty()
-            hevConfig.writeText(
-                """
-                tunnel:
-                  name: tun0
-                  mtu: 1400
-                  ipv4: 172.19.0.1
-                  icmp: 'reply'
-                socks5:
-                  port: $SOCKS_PORT
-                  address: 127.0.0.1
-                  udp: 'udp'
-                  $auth
-                misc:
-                  log-file: stderr
-                  log-level: warn
-                """.trimIndent() + "\n"
-            )
-            android.system.Os.chmod(hevConfig.absolutePath, 384)
-            val fd = tun.detachFd()
-            tunFd = null
-            if (!TProxyService.TProxyStartService(hevConfig.absolutePath, fd)) {
-                throw IllegalStateException("tun2socks (hev-socks5-tunnel) failed to start")
-            }
-
             CoreState.status = "Connected — VPN active"
-            CoreState.log("VPN tunnel up; all traffic via Aether SOCKS5 127.0.0.1:$SOCKS_PORT")
+            CoreState.log(if (native) "Native TUN active" else "VPN via Aether SOCKS5 127.0.0.1:$SOCKS_PORT")
 
             // Stay alive until the core exits or the user stops us.
             val exit = process.waitFor()
@@ -190,6 +166,77 @@ class AetherVpnService : VpnService() {
                 stopAll("Error: ${e.message}")
                 stopSelf()
             }
+        }
+    }
+
+    private fun sendTunnel(name: String, child: Process, tun: ParcelFileDescriptor) {
+        val address = android.net.LocalSocketAddress(name, android.net.LocalSocketAddress.Namespace.ABSTRACT)
+        repeat(100) {
+            if (stopping || !child.isAlive) error("Native TUN launcher stopped")
+            android.net.LocalSocket().use { socket ->
+                try {
+                    socket.connect(address)
+                } catch (_: java.io.IOException) {
+                    Thread.sleep(50)
+                    return@repeat
+                }
+                check(socket.peerCredentials.uid == android.os.Process.myUid())
+                socket.setFileDescriptorsForSend(arrayOf(tun.fileDescriptor))
+                socket.outputStream.write(1)
+                return
+            }
+        }
+        error("Native TUN launcher timed out")
+    }
+
+    private fun establishVpn(mtu: Int, native: Boolean): ParcelFileDescriptor {
+        val builder = Builder()
+            .setSession("Aether")
+            .setMtu(mtu)
+            .addAddress("172.19.0.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.8.8")
+        if (native) builder.addRoute("::", 0).addAddress("fd00:19::1", 126)
+        try {
+            // The core runs under our uid; keep our own traffic out of the
+            // tunnel so the core does not loop into itself.
+            builder.addDisallowedApplication(packageName)
+        } catch (e: Exception) {
+            throw IllegalStateException("Cannot exclude the VPN process", e)
+        }
+        val tun = builder.establish()
+            ?: throw IllegalStateException("VPN establish() returned null. If the app cannot start its service on HyperOS/MIUI, enable Autostart and set battery usage to unrestricted, then retry.")
+        return tun
+    }
+
+    private fun startBridge(tun: ParcelFileDescriptor, options: Map<String,String>, mtu: Int) {
+        val hevConfig = File(filesDir, "hev.yml")
+        val auth = options["proxy-auth-file"]?.let {
+            "username: '" + it.substringBefore(':') + "'\n              password: '" + it.substringAfter(':') + "'"
+        }.orEmpty()
+        hevConfig.writeText(
+            """
+            tunnel:
+              name: tun0
+              mtu: $mtu
+              ipv4: 172.19.0.1
+              icmp: 'reply'
+            socks5:
+              port: $SOCKS_PORT
+              address: 127.0.0.1
+              udp: 'udp'
+              $auth
+            misc:
+              log-file: stderr
+              log-level: warn
+            """.trimIndent() + "\n"
+        )
+        android.system.Os.chmod(hevConfig.absolutePath, 384)
+        val fd = tun.detachFd()
+        tunFd = null
+        if (!TProxyService.TProxyStartService(hevConfig.absolutePath, fd)) {
+            throw IllegalStateException("tun2socks (hev-socks5-tunnel) failed to start")
         }
     }
 
