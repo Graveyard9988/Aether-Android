@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/tgir0]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -10,10 +10,7 @@ permissions:
   contents: write
 
 env:
-  AETHER_VERSION: v2.5.0
-  AETHER_ARM64_SHA256: 24e5ada7cab528da4c876c6686c3b67f3500a70e4a146139f18a620800c12c5f
-  PSIPHON_SHA256: b6921388b87109837f2ee60504de6854259ae4276a085e4922f300e15e20ebcc
-  LYREBIRD_SHA256: 1dd9ab5e6dbb752348e5eb320995a546e3680fd999f837f67e1510a71f963a33
+  AETHER_VERSION: 52e295cb8e7999808fd971a109df711d9fa210b8
   HEV_VERSION: 2.21.0
   HEV_AAR_SHA256: 1bbdf035cf1185bcff63a3c8396b4949cff8cf385023d3f4d16dff786902ad34
   EXPECTED_CERT_SHA256: d6cc259e3ce5ab8613a318a200de36c985dc52fcfeb269892df9904192834bb7
@@ -33,35 +30,50 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Fetch Aether core (pinned, checksum-verified)
+      - uses: actions/checkout@v4
+        with:
+          repository: TGIR0/Aether
+          ref: ${{ env.AETHER_VERSION }}
+          path: upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+          cache: false
+      - id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+      - name: Build pinned TGIR0 Android core and transports
+        working-directory: upstream/aether
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+          BORING_BSSL_RUST_CPPLIB_aarch64_linux_android: static:-bundle=c++
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl -fsSL -o aether.tar.gz "https://github.com/CluvexStudio/Aether/releases/download/${AETHER_VERSION}/aether-android-arm64.tar.gz"
-          curl -fsSL -o aether.tar.gz.sha256 "https://github.com/CluvexStudio/Aether/releases/download/${AETHER_VERSION}/aether-android-arm64.tar.gz.sha256"
-          echo "${AETHER_ARM64_SHA256}  aether.tar.gz" | sha256sum -c -
-          sha256sum -c aether.tar.gz.sha256 || grep -q "${AETHER_ARM64_SHA256}" aether.tar.gz.sha256
-          mkdir -p aether-extract && tar -xzf aether.tar.gz -C aether-extract
-          find aether-extract -type f | sort
-          # The tarball ships runtime helpers in pt/ beside the binary:
-          # psiphon-tunnel-core (needed by --handshake-via <region> and the
-          # psiphon modes) and lyrebird (Tor pluggable transport). Package
-          # every one of them; the app points the core at them via
-          # AETHER_PSIPHON_BIN / AETHER_TOR_PT / AETHER_NATIVE_LIB_DIR.
-          test -f aether-extract/aether
-          test -f aether-extract/pt/psiphon-tunnel-core
-          test -f aether-extract/pt/lyrebird
-          echo "${PSIPHON_SHA256}  aether-extract/pt/psiphon-tunnel-core" | sha256sum -c -
-          echo "${LYREBIRD_SHA256}  aether-extract/pt/lyrebird" | sha256sum -c -
+          test "$(git rev-parse HEAD)" = "$AETHER_VERSION"
+          cargo install cargo-ndk --locked
+          cargo ndk -t arm64-v8a --platform 29 build --release --locked --bin aether --features tor
+          export CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          bash ../pt-build.sh android arm64 "$PWD/pt" "" "$PWD/LICENSES"
+          bash ../psiphon-build.sh android arm64 "$PWD/pt" "" "$PWD/LICENSES"
+          cp ../LICENSE LICENSES/aether-LICENSE.txt
           JNILIBS="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$JNILIBS"
-          cp aether-extract/aether "$JNILIBS/libaether.so"
-          cp aether-extract/pt/psiphon-tunnel-core "$JNILIBS/libpsiphon.so"
-          cp aether-extract/pt/lyrebird "$JNILIBS/liblyrebird.so"
+          cp target/aarch64-linux-android/release/aether "$JNILIBS/libaether.so"
+          cp pt/psiphon-tunnel-core "$JNILIBS/libpsiphon.so"
+          cp pt/lyrebird "$JNILIBS/liblyrebird.so"
           chmod +x "$JNILIBS"/*.so
           # Ship upstream license notices inside the APK too.
           mkdir -p "$GITHUB_WORKSPACE/app/src/main/assets/licenses"
-          cp aether-extract/LICENSES/*.txt "$GITHUB_WORKSPACE/app/src/main/assets/licenses/"
+          cp LICENSES/*.txt "$GITHUB_WORKSPACE/app/src/main/assets/licenses/"
           ls -l "$JNILIBS/" "$GITHUB_WORKSPACE/app/src/main/assets/licenses/"
 
       - name: Fetch hev-socks5-tunnel AAR (pinned, checksum-verified)
@@ -76,6 +88,7 @@ jobs:
           DEBUG_KEYSTORE_PKCS12_B64: ${{ secrets.DEBUG_KEYSTORE_PKCS12_B64 }}
         run: |
           set -euo pipefail
+          if [[ -z "$DEBUG_KEYSTORE_PKCS12_B64" && "$GITHUB_REF" != refs/tags/* ]]; then exit 0; fi
           test -n "$DEBUG_KEYSTORE_PKCS12_B64"
           echo "$DEBUG_KEYSTORE_PKCS12_B64" | base64 -d > "$RUNNER_TEMP/debug-keystore.p12"
           echo "DEBUG_KEYSTORE_FILE=$RUNNER_TEMP/debug-keystore.p12" >> "$GITHUB_ENV"
@@ -92,7 +105,7 @@ jobs:
           "$APKSIGNER" verify --print-certs "$APK" | tee certs.txt
           GOT="$(grep -i 'SHA-256 digest' certs.txt | head -1 | sed 's/.*: //' | tr -d ' :\r' | tr 'A-F' 'a-f')"
           echo "cert sha256: $GOT"
-          test "$GOT" = "$EXPECTED_CERT_SHA256"
+          if [[ -n "${DEBUG_KEYSTORE_FILE:-}" ]]; then test "$GOT" = "$EXPECTED_CERT_SHA256"; fi
           # All three executables must be packaged for the nativeLibraryDir trick.
           unzip -l "$APK" | tee apk-contents.txt
           grep -q "lib/arm64-v8a/libaether.so" apk-contents.txt
